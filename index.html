@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Bloomstead: Cozy Block Puzzle</title>
+  <link rel="icon" href="data:," />
+  <link rel="preload" as="image" href="assets/logo.png" fetchpriority="high" />
+  <!-- Critical inline styles so the loading screen renders immediately before external CSS/JS load -->
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 35%, #5b3b1e 0%, #2a180b 100%);
+      font-family: "Trebuchet MS", "Segoe UI Rounded", system-ui, -apple-system, sans-serif;
+    }
+    #boot-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 999;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      padding: 24px;
+      background: radial-gradient(circle at 50% 30%, #7c4d24 0%, #3d210d 100%);
+      color: #fff5df;
+      text-align: center;
+      opacity: 1;
+      transition: opacity 0.45s ease;
+    }
+    #boot-screen.is-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #boot-logo {
+      width: min(76vw, 340px);
+      height: auto;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.38));
+    }
+    #boot-status {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: 0.3px;
+      text-shadow: 0 2px 0 rgba(0, 0, 0, 0.35);
+    }
+    #boot-bar {
+      width: min(74vw, 280px);
+      height: 22px;
+      padding: 3px;
+      border-radius: 999px;
+      background: #421f0c;
+      border: 3px solid #2b1306;
+      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.3);
+      box-sizing: border-box;
+    }
+    #boot-bar-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(180deg, #98e041 0%, #58a617 100%);
+      transition: width 0.2s ease-out;
+    }
+    #boot-error {
+      display: none;
+      max-width: 300px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      background: #fff4da;
+      color: #4a230e;
+      border: 3px solid #4a230e;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+      font-size: 13px;
+      font-weight: 800;
+    }
+    #boot-error.is-visible {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    #boot-retry-btn {
+      border: 2.5px solid #4a230e;
+      border-radius: 12px;
+      padding: 8px 20px;
+      background: linear-gradient(180deg, #ffd152 0%, #e69510 100%);
+      color: #4a230e;
+      font-size: 14px;
+      font-weight: 900;
+      cursor: pointer;
+      box-shadow: 0 3px 0 #7a4604;
+    }
+  </style>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://sdk.crazygames.com/crazygames-sdk-v3.js"></script>
+</head>
+<body>
+  <div id="boot-screen" role="status" aria-live="polite">
+    <img id="boot-logo" src="assets/logo.png" alt="Bloomstead" />
+    <div id="boot-bar"><div id="boot-bar-fill"></div></div>
+    <div id="boot-status">Loading village...</div>
+    <div id="boot-error">
+      <div id="boot-error-text">Failed to load asset.</div>
+      <button id="boot-retry-btn" type="button">Retry</button>
+    </div>
+  </div>
+
+  <div id="app-shell">
+    <div id="game-stage">
+      <!-- Main 60fps HTML5 Canvas (renders background, falling leaves, sprites, board, blocks, FX, animations) -->
+      <canvas id="game-canvas" width="540" height="960"></canvas>
+
+      <!-- Overlay container for crisp interactive UI hit-targets that match our canvas / sprite-framed screens -->
+      <div id="ui-layer"></div>
+    </div>
+  </div>
+
+  <script src="game.js?v=2"></script>
+</body>
+</html>
