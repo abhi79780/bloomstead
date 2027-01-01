@@ -11,191 +11,441 @@
   const STAGE_H = 960;
   const GRID_N = 8;
   const SAVE_KEY = 'bloomstead_save_v1';
-  const ADS_ENABLED = false; // Single switch: keep false for Basic Launch; set true for Full Launch
-  const AD_COOLDOWN_MS = 3 * 60 * 1000; // 3 minutes between any two ads AND no ad in first 3 min of session
   const UPGRADE_AD_COOLDOWN_MS = 5 * 60 * 1000; // Upgrade rewarded ad allowed at most once every 5 minutes
 
   // --------------------------------------------------------------------------
-  // 0. CRAZYGAMES SDK v3 WRAPPER (safe fallback if blocked/offline)
+  // 0. PLAYGAMA BRIDGE v2 WRAPPER (safe fallback if offline/mock)
   // --------------------------------------------------------------------------
-  const CG = {
-    sdk: null,
+  const PG = {
+    bridge: null,
     ready: false,
-    gameplayActive: false,
+    language: 'en',
+    gameReadySent: false,
+    levelActive: false,
+    levelPausedState: false,
+    platformPaused: false,
+    platformMuted: false,
     adInProgress: false,
-    adPaused: false,
-    lastAdAt: Date.now(), // Shared timer: blocks ads for first 3 min of session AND 3 min after any ad
-    lastUpgradeAdAt: 0, // Upgrade rewarded ad timer: at most once every 5 minutes
-    platformMuted: new URLSearchParams(window.location.search).get('muteAudio') === 'true',
+    boardFullCount: 0,
+    lastUpgradeAdAt: 0,
+    serverTimeOffsetMs: 0,
+    _interstitialDone: null,
+    _rewardedDone: null,
+    _rewardedGranted: false,
+
     async init() {
       try {
-        if (window.CrazyGames && window.CrazyGames.SDK && typeof window.CrazyGames.SDK.init === 'function') {
-          await window.CrazyGames.SDK.init();
-          this.sdk = window.CrazyGames.SDK;
-          this.ready = true;
-          this.syncSettings();
-          if (this.sdk.game && typeof this.sdk.game.addSettingsChangeListener === 'function') {
-            this.sdk.game.addSettingsChangeListener(() => this.syncSettings());
+        if (!window.bridge || typeof window.bridge.initialize !== 'function') {
+          console.warn('[Bridge] SDK not present, running offline fallback.');
+          return;
+        }
+        await window.bridge.initialize();
+        this.bridge = window.bridge;
+        this.ready = true;
+
+        // Read language once after initialization (English fallback)
+        const lang = this.bridge.platform?.language;
+        this.language = (typeof lang === 'string' && lang.length) ? lang : 'en';
+
+        // Apply initial platform audio state
+        if (typeof this.bridge.platform?.isAudioEnabled === 'boolean') {
+          this.platformMuted = !this.bridge.platform.isAudioEnabled;
+        }
+
+        const EV = this.bridge.EVENT_NAME || {};
+
+        // Listen to platform audio & pause signals
+        if (this.bridge.platform && typeof this.bridge.platform.on === 'function') {
+          if (EV.AUDIO_STATE_CHANGED) {
+            this.bridge.platform.on(EV.AUDIO_STATE_CHANGED, isEnabled => {
+              console.log('[PLATFORM] AUDIO_STATE_CHANGED:', isEnabled);
+              this.platformMuted = !isEnabled;
+              this.applyAudioState();
+            });
+          }
+          if (EV.PAUSE_STATE_CHANGED) {
+            this.bridge.platform.on(EV.PAUSE_STATE_CHANGED, isPaused => {
+              console.log('[PLATFORM] PAUSE_STATE_CHANGED:', isPaused);
+              this.platformPaused = Boolean(isPaused);
+              if (this.platformPaused) {
+                this.muteAudioNow();
+              } else {
+                this.applyAudioState();
+              }
+            });
           }
         }
+
+        // Listen to advertisement state changes
+        if (this.bridge.advertisement) {
+          // Use Playgama Bridge config default (minimumDelayBetweenInterstitial: 60) with no conflicting runtime override
+          // Per Bridge v2 docs: check interstitialState at startup in case platform opens an ad immediately
+          if (this.bridge.advertisement.interstitialState === 'opened') {
+            this.adInProgress = true;
+            this.platformPaused = true;
+            this.muteAudioNow();
+          }
+          console.log('[INTERSTITIAL] Interstitial supported:', Boolean(this.bridge.advertisement.isInterstitialSupported), '| state:', this.bridge.advertisement.interstitialState, '| minDelay:', this.bridge.advertisement.minimumDelayBetweenInterstitial);
+        } else {
+          console.log('[INTERSTITIAL] Interstitial unavailable: bridge.advertisement missing');
+        }
+        if (this.bridge.advertisement && typeof this.bridge.advertisement.on === 'function') {
+          if (EV.INTERSTITIAL_STATE_CHANGED) {
+            this.bridge.advertisement.on(EV.INTERSTITIAL_STATE_CHANGED, adState => {
+              console.log('[Bridge] interstitial state:', adState);
+              if (adState === 'loading') {
+                console.log('[ADS] Interstitial loading');
+                this.adInProgress = true;
+                this.platformPaused = true;
+                this.muteAudioNow();
+              } else if (adState === 'opened') {
+                console.log('[INTERSTITIAL] Opened');
+                this.adInProgress = true;
+                this.platformPaused = true;
+                this.muteAudioNow();
+              } else if (adState === 'closed') {
+                console.log('[INTERSTITIAL] Closed');
+                this.adInProgress = false;
+                this.platformPaused = false;
+                this.applyAudioState();
+                const cb = this._interstitialDone;
+                this._interstitialDone = null;
+                if (cb) cb('closed');
+              } else if (adState === 'failed') {
+                console.log('[INTERSTITIAL] Interstitial failed');
+                this.adInProgress = false;
+                this.platformPaused = false;
+                this.applyAudioState();
+                const cb = this._interstitialDone;
+                this._interstitialDone = null;
+                if (cb) cb('failed');
+              }
+            });
+          }
+          if (EV.REWARDED_STATE_CHANGED) {
+            this.bridge.advertisement.on(EV.REWARDED_STATE_CHANGED, adState => {
+              console.log('[Bridge] rewarded state:', adState);
+              if (adState === 'opened' || adState === 'loading') {
+                this.adInProgress = true;
+                this.platformPaused = true;
+                this.muteAudioNow();
+              } else if (adState === 'rewarded') {
+                // ONLY grant reward when SDK explicitly reports 'rewarded'
+                this._rewardedGranted = true;
+              } else if (adState === 'closed' || adState === 'failed') {
+                const granted = this._rewardedGranted && adState !== 'failed';
+                this._rewardedGranted = false;
+                this.adInProgress = false;
+                this.platformPaused = false;
+                this.applyAudioState();
+                const cb = this._rewardedDone;
+                this._rewardedDone = null;
+                if (cb) cb(granted);
+              }
+            });
+          }
+        }
+
+        this.applyAudioState();
+        // Sync platform server time offset (best-effort; falls back cleanly to device clock)
+        try {
+          if (this.bridge.platform && typeof this.bridge.platform.getServerTime === 'function') {
+            const st = await this.bridge.platform.getServerTime();
+            if (typeof st === 'number' && Number.isFinite(st) && st > 0) {
+              this.serverTimeOffsetMs = st - Date.now();
+              console.log('[Bridge] server time synced, offset ms:', this.serverTimeOffsetMs);
+            }
+          }
+        } catch (err) {
+          console.warn('[Bridge] getServerTime unavailable, using device clock:', err?.message || err);
+        }
+        console.log('[ADS] Bridge initialized | platform:', this.bridge.platform?.id, '| lang:', this.language, '| audioEnabled:', !this.platformMuted);
       } catch (err) {
-        console.warn('CrazyGames SDK unavailable, running offline:', err?.message || err);
-        this.sdk = null;
+        console.warn('[Bridge] initialize failed, running offline fallback:', err?.message || err);
+        this.bridge = null;
         this.ready = false;
       }
     },
-    syncSettings() {
-      try {
-        const s = this.sdk?.game?.settings;
-        if (s && typeof s.muteAudio === 'boolean') {
-          this.platformMuted = Boolean(s.muteAudio);
-        }
-      } catch {}
-      if (this.platformMuted) {
+
+    muteAudioNow() {
+      if (typeof AudioFX !== 'undefined') {
         AudioFX.stopMusic();
-        if (AudioFX.sfxGain && AudioFX.ctx) {
-          AudioFX.sfxGain.gain.setValueAtTime(0, AudioFX.ctx.currentTime);
+        if (AudioFX.ctx) {
+          const now = AudioFX.ctx.currentTime;
+          if (AudioFX.musicGain) AudioFX.musicGain.gain.setValueAtTime(0, now);
+          if (AudioFX.sfxGain) AudioFX.sfxGain.gain.setValueAtTime(0, now);
         }
-      } else if (typeof AudioFX !== 'undefined' && AudioFX.ctx) {
-        const now = AudioFX.ctx.currentTime;
-        if (AudioFX.sfxGain) AudioFX.sfxGain.gain.setValueAtTime(state.muted ? 0 : 1, now);
-        if (AudioFX.musicGain) AudioFX.musicGain.gain.setValueAtTime(state.musicMuted ? 0 : 1, now);
       }
     },
-    loadingStart() {
-      try { if (this.ready && this.sdk?.game?.loadingStart) this.sdk.game.loadingStart(); } catch {}
-    },
-    loadingStop() {
-      try { if (this.ready && this.sdk?.game?.loadingStop) this.sdk.game.loadingStop(); } catch {}
-    },
-    gameplayStart() {
-      if (this.gameplayActive) return;
-      this.gameplayActive = true;
-      try { if (this.ready && this.sdk?.game?.gameplayStart) this.sdk.game.gameplayStart(); } catch {}
-    },
-    gameplayStop() {
-      if (!this.gameplayActive) return;
-      this.gameplayActive = false;
-      try { if (this.ready && this.sdk?.game?.gameplayStop) this.sdk.game.gameplayStop(); } catch {}
-    },
-    dataGet(key) {
-      try {
-        if (this.ready && this.sdk?.data?.getItem) return this.sdk.data.getItem(key);
-      } catch {}
-      return null;
-    },
-    dataSet(key, val) {
-      try {
-        if (this.ready && this.sdk?.data?.setItem) this.sdk.data.setItem(key, val);
-      } catch {}
-    },
-    dataRemove(key) {
-      try {
-        if (this.ready && this.sdk?.data?.removeItem) this.sdk.data.removeItem(key);
-      } catch {}
-    },
-    pauseForAd() {
-      this.adPaused = true;
-      this.gameplayStop();
-      AudioFX.stopMusic();
+
+    applyAudioState() {
+      if (typeof AudioFX === 'undefined') return;
+      if (this.platformMuted || this.platformPaused || this.adInProgress) {
+        this.muteAudioNow();
+        return;
+      }
       if (AudioFX.ctx) {
         const now = AudioFX.ctx.currentTime;
-        if (AudioFX.musicGain) AudioFX.musicGain.gain.setValueAtTime(0, now);
-        if (AudioFX.sfxGain) AudioFX.sfxGain.gain.setValueAtTime(0, now);
-      }
-    },
-    resumeAfterAd() {
-      this.adPaused = false;
-      this.adInProgress = false;
-      if (AudioFX.ctx && !this.platformMuted) {
-        const now = AudioFX.ctx.currentTime;
         if (AudioFX.sfxGain) AudioFX.sfxGain.gain.setValueAtTime(state.muted ? 0 : 1, now);
         if (AudioFX.musicGain) AudioFX.musicGain.gain.setValueAtTime(state.musicMuted ? 0 : 1, now);
       }
-      if (!this.platformMuted && !state.musicMuted && state.hasInteracted && !document.hidden) {
+      if (!state.musicMuted && state.hasInteracted && !document.hidden) {
         AudioFX.startMusic();
       }
     },
-    requestAd(type, onFinished, onError) {
-      console.log(`[CG Ad] requestAd("${type}") called | ADS_ENABLED=${ADS_ENABLED} ready=${this.ready} inProgress=${this.adInProgress}`);
-      if (!ADS_ENABLED) {
-        console.log(`[CG Ad] skipped ("${type}") — ADS_ENABLED is false`);
-        if (onError) onError('adsDisabled');
+
+    sendMessage(message, params) {
+      try {
+        if (this.ready && this.bridge?.platform?.sendMessage) {
+          if (params !== undefined) this.bridge.platform.sendMessage(message, params);
+          else this.bridge.platform.sendMessage(message);
+        }
+      } catch (err) {
+        console.warn('[Bridge] sendMessage failed:', message, err?.message || err);
+      }
+    },
+
+    sendGameReadyOnce() {
+      if (this.gameReadySent) return;
+      this.gameReadySent = true;
+      this.sendMessage('game_ready');
+      console.log('[Bridge] sent game_ready');
+    },
+
+    loadingStart() {
+      this.sendMessage('in_game_loading_started');
+    },
+
+    loadingStop() {
+      this.sendMessage('in_game_loading_stopped');
+    },
+
+    levelStarted(level) {
+      if (this.levelActive) return;
+      this.levelActive = true;
+      this.levelPausedState = false;
+      this.sendMessage('level_started', { level: String(level) });
+    },
+
+    levelCompleted(level) {
+      this.levelActive = false;
+      this.levelPausedState = false;
+      this.sendMessage('level_completed', { level: String(level) });
+    },
+
+    levelFailed(level) {
+      this.levelActive = false;
+      this.levelPausedState = false;
+      this.sendMessage('level_failed', { level: String(level) });
+    },
+
+    syncGameplayState() {
+      const shouldPlay = state.screen === 'game' && !state.modal && !this.platformPaused && !this.adInProgress;
+      if (shouldPlay) {
+        if (!this.levelActive) {
+          this.levelStarted(state.level);
+        } else if (this.levelPausedState) {
+          this.levelPausedState = false;
+          this.sendMessage('level_resumed', { level: String(state.level) });
+        }
+      } else if (this.levelActive && !this.levelPausedState) {
+        this.levelPausedState = true;
+        this.sendMessage('level_paused', { level: String(state.level) });
+      }
+    },
+
+    async storageGet(key) {
+      try {
+        if (this.ready && this.bridge?.storage?.get) {
+          const data = await this.bridge.storage.get([key]);
+          if (Array.isArray(data) && data.length > 0 && data[0] != null) return data[0];
+          if (typeof data === 'string') return data;
+        }
+      } catch (err) {
+        console.warn('[Bridge] storage.get failed:', err?.message || err);
+      }
+      return null;
+    },
+
+    storageSet(key, val) {
+      try {
+        if (this.ready && this.bridge?.storage?.set) {
+          this.bridge.storage.set([key], [val]).catch(() => {});
+        }
+      } catch (err) {
+        console.warn('[Bridge] storage.set failed:', err?.message || err);
+      }
+    },
+
+    storageDelete(key) {
+      try {
+        if (this.ready && this.bridge?.storage?.delete) {
+          this.bridge.storage.delete([key]).catch(() => {});
+        }
+      } catch (err) {
+        console.warn('[Bridge] storage.delete failed:', err?.message || err);
+      }
+    },
+
+    isInterstitialSupported() {
+      return Boolean(this.ready && this.bridge?.advertisement?.isInterstitialSupported);
+    },
+
+    isRewardedSupported() {
+      return Boolean(this.ready && this.bridge?.advertisement?.isRewardedSupported);
+    },
+
+    showInterstitial(placement, onDone) {
+      if (!this.isInterstitialSupported()) {
+        console.log('[INTERSTITIAL] Unavailable (isInterstitialSupported=false)');
+        if (onDone) onDone('unavailable');
         return;
       }
       if (this.adInProgress) {
-        console.log(`[CG Ad] blocked repeat request ("${type}") — ad already in progress`);
+        console.log('[INTERSTITIAL] Unavailable (ad already in progress)');
+        if (onDone) onDone('busy');
         return;
       }
-      if (!this.ready || !this.sdk?.ad?.requestAd) {
-        console.log(`[CG Ad] adError ("${type}") — SDK unavailable (code: other)`);
-        if (onError) onError('other');
-        return;
-      }
-      this.adInProgress = true;
-      let done = false;
-      const finishOnce = (ok, errCode = null) => {
-        if (done) return;
-        done = true;
-        if (ok) this.lastAdAt = Date.now(); // Reset shared 3-min timer after any completed midgame or rewarded ad
-        this.resumeAfterAd();
-        if (ok) {
-          if (onFinished) onFinished();
-        } else {
-          if (onError) onError(errCode || 'other');
+      let finished = false;
+      let safetyTimer = null;
+      const doneOnce = (outcome) => {
+        if (finished) return;
+        finished = true;
+        if (safetyTimer) { clearTimeout(safetyTimer); safetyTimer = null; }
+        this._interstitialDone = null;
+        if (onDone) onDone(outcome || 'done');
+      };
+      this._interstitialDone = doneOnce;
+      // Safety net if a platform adapter silently suppresses the ad without emitting closed/failed
+      safetyTimer = setTimeout(() => {
+        if (!finished && this.bridge?.advertisement?.interstitialState !== 'opened') {
+          console.log('[INTERSTITIAL] Unavailable (no terminal event received)');
+          this.adInProgress = false;
+          this.platformPaused = false;
+          this.applyAudioState();
+          doneOnce('timeout');
         }
-      };
-      const errorMessages = {
-        adsDisabled: 'Ads are disabled on this domain.',
-        unfilled: 'No ad available right now.',
-        adblock: 'Ad blocker detected — continuing without ad.',
-        adCooldown: 'Please wait a moment before another ad.',
-        other: 'Ad could not be loaded right now.',
-      };
+      }, 4000);
       try {
-        this.sdk.ad.requestAd(type, {
-          adStarted: () => {
-            console.log(`[CG Ad] adStarted ("${type}") — pausing & muting`);
-            this.pauseForAd();
-          },
-          adFinished: () => {
-            console.log(`[CG Ad] adFinished ("${type}") — resuming & restoring audio`);
-            finishOnce(true);
-          },
-          adError: (error) => {
-            const rawCode = error && typeof error === 'object' ? error.code : error;
-            const code = ['adsDisabled', 'unfilled', 'adblock', 'adCooldown'].includes(rawCode) ? rawCode : 'other';
-            console.log(`[CG Ad] adError ("${type}") code=${code}`, error || '');
-            showToast(errorMessages[code]);
-            finishOnce(false, code);
-          },
-        });
+        const adv = this.bridge.advertisement;
+        console.log('[INTERSTITIAL] BEFORE showInterstitial | placement:', placement, '| supported:', Boolean(adv?.isInterstitialSupported), '| stateBefore:', adv?.interstitialState, '| minDelay:', adv?.minimumDelayBetweenInterstitial);
+        console.log('[INTERSTITIAL] Request started | placement:', placement);
+        adv.showInterstitial(placement);
+        console.log('[INTERSTITIAL] AFTER showInterstitial | stateAfter:', adv?.interstitialState);
       } catch (err) {
-        console.log(`[CG Ad] adError ("${type}") thrown code=other`, err);
-        showToast(errorMessages.other);
-        finishOnce(false, 'other');
+        console.log('[INTERSTITIAL] Error:', err?.message || err);
+        this.adInProgress = false;
+        this.platformPaused = false;
+        this.applyAudioState();
+        doneOnce('error');
       }
     },
-    tryMidgameAd(reason, onDone) {
-      if (!ADS_ENABLED) {
-        if (onDone) onDone();
+
+    showRewarded(placement, onRewarded, onNotRewarded) {
+      if (!this.isRewardedSupported() || this.adInProgress) {
+        if (onNotRewarded) onNotRewarded();
         return;
       }
-      const elapsed = Date.now() - this.lastAdAt;
-      if (elapsed < AD_COOLDOWN_MS) {
-        console.log(`[CG Ad] skipped midgame (${reason}) — cooldown ${Math.ceil((AD_COOLDOWN_MS - elapsed) / 1000)}s left`);
-        if (onDone) onDone();
-        return;
+      this._rewardedGranted = false;
+      this._rewardedDone = granted => {
+        if (granted) {
+          if (onRewarded) onRewarded();
+        } else {
+          if (onNotRewarded) onNotRewarded();
+        }
+      };
+      try {
+        this.bridge.advertisement.showRewarded(placement);
+      } catch (err) {
+        console.warn('[Bridge] showRewarded failed:', err?.message || err);
+        this._rewardedDone = null;
+        this._rewardedGranted = false;
+        this.adInProgress = false;
+        this.platformPaused = false;
+        this.applyAudioState();
+        if (onNotRewarded) onNotRewarded();
       }
-      console.log(`[CG Ad] trying midgame (${reason})`);
-      this.requestAd('midgame', onDone, onDone);
     },
   };
 
-  function syncCGGameplayState() {
-    if (state.screen === 'game' && !state.modal && !CG.adPaused) CG.gameplayStart();
-    else CG.gameplayStop();
-  }
+  // Centralized RewardedAdManager built strictly on the existing Playgama Bridge v2 wrapper
+  const RewardedAdManager = {
+    _seq: 0,
+    isSupported() {
+      return PG.isRewardedSupported();
+    },
+    isBusy() {
+      return Boolean(PG.adInProgress);
+    },
+    hasClaimedTx(txId) {
+      return Boolean(txId && Array.isArray(state.rewardedTxLog) && state.rewardedTxLog.includes(txId));
+    },
+    markClaimedTx(txId) {
+      if (!txId) return;
+      if (!Array.isArray(state.rewardedTxLog)) state.rewardedTxLog = [];
+      if (!state.rewardedTxLog.includes(txId)) {
+        state.rewardedTxLog.push(txId);
+        if (state.rewardedTxLog.length > 60) state.rewardedTxLog = state.rewardedTxLog.slice(-60);
+      }
+    },
+    makeTxId(prefix) {
+      this._seq += 1;
+      return `${prefix}-${Date.now()}-${this._seq}`;
+    },
+    request(placement, txId, { onRewarded, onFailedOrCancelled, onUnavailable } = {}) {
+      if (!this.isSupported()) {
+        showToast('No ad available right now.');
+        if (onUnavailable) onUnavailable();
+        else if (onFailedOrCancelled) onFailedOrCancelled('unavailable');
+        return false;
+      }
+      if (this.isBusy()) {
+        return false;
+      }
+      if (txId && this.hasClaimedTx(txId)) {
+        showToast('Reward already claimed!');
+        if (onFailedOrCancelled) onFailedOrCancelled('duplicate');
+        return false;
+      }
+      let settled = false;
+      PG.showRewarded(
+        placement,
+        () => {
+          if (settled) return;
+          settled = true;
+          if (txId && this.hasClaimedTx(txId)) return;
+          if (txId) this.markClaimedTx(txId);
+          if (onRewarded) onRewarded(txId);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          showToast('Ad closed or unavailable — no reward granted.');
+          if (onFailedOrCancelled) onFailedOrCancelled('failed_or_cancelled');
+        }
+      );
+      return true;
+    },
+  };
+
+  // Unified PlaygamaAdManager (interstitial + rewarded) built strictly on Playgama Bridge v2
+  const PlaygamaAdManager = {
+    isInterstitialSupported() {
+      return PG.isInterstitialSupported();
+    },
+    isRewardedSupported() {
+      return PG.isRewardedSupported();
+    },
+    isBusy() {
+      return Boolean(PG.adInProgress);
+    },
+    showInterstitial(placement, onDone) {
+      PG.showInterstitial(placement, onDone);
+    },
+    requestRewarded(placement, txId, handlers) {
+      return RewardedAdManager.request(placement, txId, handlers);
+    },
+  };
 
   // --------------------------------------------------------------------------
   // 1. EXACT VERIFIED SPRITE ATLAS DEFINITIONS (tight alpha bounding boxes)
@@ -447,8 +697,12 @@
   // --------------------------------------------------------------------------
   // 2. SEEDED PRNG (used for Daily Puzzle using YYYY-MM-DD date seed)
   // --------------------------------------------------------------------------
+  function getPlatformNow() {
+    return new Date(Date.now() + (typeof PG !== 'undefined' ? (PG.serverTimeOffsetMs || 0) : 0));
+  }
+
   function getTodayKey() {
-    const d = new Date();
+    const d = getPlatformNow();
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
@@ -456,13 +710,13 @@
   }
 
   const DAILY_GIFT_REWARDS = [
-    { day: 1, coins: 50,  wood: 0,  flowers: 0,  sprite: 'icon_coin',   label: '50 Coins' },
-    { day: 2, coins: 0,   wood: 5,  flowers: 0,  sprite: 'icon_wood',   label: '5 Wood' },
-    { day: 3, coins: 0,   wood: 0,  flowers: 5,  sprite: 'icon_flower', label: '5 Flowers' },
-    { day: 4, coins: 100, wood: 0,  flowers: 0,  sprite: 'icon_coin',   label: '100 Coins' },
-    { day: 5, coins: 0,   wood: 10, flowers: 0,  sprite: 'icon_wood',   label: '10 Wood' },
-    { day: 6, coins: 0,   wood: 0,  flowers: 10, sprite: 'icon_flower', label: '10 Flowers' },
-    { day: 7, coins: 200, wood: 10, flowers: 10, sprite: 'icon_gift',   label: '200 Coins + 10 Wood + 10 Flowers' },
+    { day: 1, coins: 100, wood: 0,  flowers: 0,  sprite: 'icon_coin', label: '100 Coins' },
+    { day: 2, coins: 150, wood: 0,  flowers: 0,  sprite: 'icon_coin', label: '150 Coins' },
+    { day: 3, coins: 200, wood: 0,  flowers: 0,  sprite: 'icon_coin', label: '200 Coins' },
+    { day: 4, coins: 250, wood: 0,  flowers: 0,  sprite: 'icon_coin', label: '250 Coins' },
+    { day: 5, coins: 350, wood: 0,  flowers: 0,  sprite: 'icon_coin', label: '350 Coins' },
+    { day: 6, coins: 450, wood: 0,  flowers: 0,  sprite: 'icon_coin', label: '450 Coins' },
+    { day: 7, coins: 700, wood: 10, flowers: 10, sprite: 'icon_gift', label: '700 Coins + Special Gift' },
   ];
 
   function normalizeDailyGift(raw) {
@@ -472,6 +726,7 @@
       lastClaimDate: typeof g.lastClaimDate === 'string' ? g.lastClaimDate : '',
       day: dayNum >= 1 && dayNum <= 7 ? Math.floor(dayNum) : 1,
       totalClaimed: Number.isFinite(Number(g.totalClaimed)) && Number(g.totalClaimed) >= 0 ? Math.floor(Number(g.totalClaimed)) : 0,
+      history: Array.isArray(g.history) ? g.history.slice(-14) : [],
     };
   }
 
@@ -483,7 +738,7 @@
   }
 
   function getMsUntilMidnight() {
-    const now = new Date();
+    const now = getPlatformNow();
     const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
     return Math.max(0, next.getTime() - now.getTime());
   }
@@ -533,23 +788,23 @@
         this.ctx = new AC();
         // Two strictly separate gain buses routed to the single AudioContext destination
         this.musicGain = this.ctx.createGain();
-        this.musicGain.gain.value = (state.musicMuted || CG.platformMuted) ? 0 : 1;
+        this.musicGain.gain.value = (state.musicMuted || PG.platformMuted || PG.platformPaused) ? 0 : 1;
         this.musicGain.connect(this.ctx.destination);
 
         this.sfxGain = this.ctx.createGain();
-        this.sfxGain.gain.value = (state.muted || CG.platformMuted) ? 0 : 1;
+        this.sfxGain.gain.value = (state.muted || PG.platformMuted || PG.platformPaused) ? 0 : 1;
         this.sfxGain.connect(this.ctx.destination);
       } else {
         const now = this.ctx.currentTime;
-        if (this.musicGain) this.musicGain.gain.setValueAtTime((state.musicMuted || CG.platformMuted) ? 0 : 1, now);
-        if (this.sfxGain) this.sfxGain.gain.setValueAtTime((state.muted || CG.platformMuted) ? 0 : 1, now);
+        if (this.musicGain) this.musicGain.gain.setValueAtTime((state.musicMuted || PG.platformMuted || PG.platformPaused) ? 0 : 1, now);
+        if (this.sfxGain) this.sfxGain.gain.setValueAtTime((state.muted || PG.platformMuted || PG.platformPaused) ? 0 : 1, now);
       }
       if (this.ctx && this.ctx.state === 'suspended') {
         this.ctx.resume().catch(() => {});
       }
     },
     tone(freq, dur, type = 'triangle', gainVal = 0.12, slideTo = null, delay = 0) {
-      if (state.muted || CG.platformMuted) return;
+      if (state.muted || PG.platformMuted || PG.platformPaused) return;
       this.unlock();
       if (!this.ctx || !this.sfxGain) return;
       const now = this.ctx.currentTime + delay;
@@ -573,7 +828,7 @@
     coin()     { this.tone(880, 0.1, 'sine', 0.08, 1175); this.tone(1175, 0.14, 'sine', 0.07, 1397, 0.06); },
     greet()    { this.tone(660, 0.12, 'sine', 0.09, 784); this.tone(880, 0.14, 'sine', 0.07, 988, 0.07); },
     musicTone(freq, dur, type = 'sine', gainVal = 0.022) {
-      if (state.musicMuted || CG.platformMuted || document.hidden) return;
+      if (state.musicMuted || PG.platformMuted || PG.platformPaused || document.hidden) return;
       this.unlock();
       if (!this.ctx || !this.musicGain || this.ctx.state !== 'running') return;
       const now = this.ctx.currentTime;
@@ -595,7 +850,7 @@
       osc.stop(now + dur + 0.03);
     },
     startMusic() {
-      if (this.bgmTimer !== null || state.musicMuted || CG.platformMuted || document.hidden) return;
+      if (this.bgmTimer !== null || state.musicMuted || PG.platformMuted || PG.platformPaused || document.hidden) return;
       this.unlock();
       if (this.musicGain && this.ctx) {
         const now = this.ctx.currentTime;
@@ -606,7 +861,7 @@
       const melody = [523, 659, 587, 784, 659, 523, 440, 523, 587, 659, 523, 392, 440, 523, 587, 523];
       const bass   = [261, null, 293, null, 220, null, 196, null];
       this.bgmTimer = setInterval(() => {
-        if (state.musicMuted || CG.platformMuted || document.hidden) { this.stopMusic(); return; }
+        if (state.musicMuted || PG.platformMuted || PG.platformPaused || document.hidden) { this.stopMusic(); return; }
         if (!this.ctx || this.ctx.state !== 'running') return;
         const m = melody[this.bgmStep % melody.length];
         const b = bass[this.bgmStep % bass.length];
@@ -678,8 +933,8 @@
       totalBlocks: 0,
       levelsCompleted: 0,
       dailyCompleted: {},
-      dailyGift: { lastClaimDate: '', day: 1, totalClaimed: 0 },
-      tutorialDone: false,
+      dailyGift: { lastClaimDate: '', day: 1, totalClaimed: 0, history: [] },
+      rewardedTxLog: [],
       owned: [],
       buildingLevels: {},
       windmillLastCollect: 0,
@@ -703,11 +958,9 @@
       const raw = localStorage.getItem(SAVE_KEY);
       if (!raw) return defaultSave();
       const parsed = JSON.parse(raw);
-      const isReturning = Boolean(parsed.tutorialDone || parsed.levelsCompleted > 0 || parsed.totalBlocks > 0 || (Array.isArray(parsed.owned) && parsed.owned.length > 0) || parsed.score > 0);
       return {
         ...defaultSave(),
         ...parsed,
-        tutorialDone: isReturning,
         buildingLevels: parsed.buildingLevels && typeof parsed.buildingLevels === 'object' ? parsed.buildingLevels : {},
         itemTimers: parsed.itemTimers && typeof parsed.itemTimers === 'object' ? parsed.itemTimers : {},
         dailyGift: normalizeDailyGift(parsed.dailyGift),
@@ -732,7 +985,7 @@
         levelsCompleted: state.levelsCompleted,
         dailyCompleted: state.dailyCompleted,
         dailyGift: state.dailyGift,
-        tutorialDone: Boolean(state.tutorialDone),
+        rewardedTxLog: Array.isArray(state.rewardedTxLog) ? state.rewardedTxLog.slice(-60) : [],
         owned: state.owned,
         buildingLevels: state.buildingLevels,
         windmillLastCollect: state.windmillLastCollect,
@@ -749,8 +1002,11 @@
         tray: state.mode === 'classic' ? state.tray : state.classicBackup?.tray || null,
         quest: state.mode === 'classic' ? state.quest : state.classicBackup?.quest || null,
       });
-      localStorage.setItem(SAVE_KEY, payload);
-      CG.dataSet(SAVE_KEY, payload);
+      if (PG.ready) {
+        PG.storageSet(SAVE_KEY, payload);
+      } else {
+        localStorage.setItem(SAVE_KEY, payload);
+      }
     } catch {
       // Ignore storage quota errors gracefully
     }
@@ -778,8 +1034,7 @@
     levelsCompleted: saved.levelsCompleted,
     dailyCompleted: saved.dailyCompleted || {},
     dailyGift: normalizeDailyGift(saved.dailyGift),
-    tutorialDone: Boolean(saved.tutorialDone),
-    tutorialStep: -1, // -1 inactive | 0 drag | 1 line clear | 2 villager request
+    rewardedTxLog: Array.isArray(saved.rewardedTxLog) ? saved.rewardedTxLog.slice(-60) : [],
     owned: Array.isArray(saved.owned) ? saved.owned : [],
     buildingLevels: saved.buildingLevels || {},
     windmillLastCollect: saved.windmillLastCollect || 0,
@@ -1739,6 +1994,7 @@
       setTimeout(() => {
         if (state.screen === 'game' && !state.modal && !canAnyTrayBlockFit()) {
           state.modal = 'boardFull';
+        PG.levelFailed(state.level);
           AudioFX.gameOver();
           renderBoardFullOverlay();
         }
@@ -1771,9 +2027,6 @@
     state.score += block.shape.length * 5;
     if (state.score > state.bestScore) state.bestScore = state.score;
     AudioFX.snap();
-    if (!state.tutorialDone && state.tutorialStep === 0) {
-      state.tutorialStep = 1;
-    }
 
     // Check full rows and columns
     const clearRows = [];
@@ -1789,9 +2042,6 @@
 
     const lines = clearRows.length + clearCols.length;
     if (lines > 0) {
-      if (!state.tutorialDone && state.tutorialStep === 1) {
-        state.tutorialStep = 2;
-      }
       const toClear = new Set();
       clearRows.forEach(r => { for (let c = 0; c < GRID_N; c++) toClear.add(`${r},${c}`); });
       clearCols.forEach(c => { for (let r = 0; r < GRID_N; r++) toClear.add(`${r},${c}`); });
@@ -1898,6 +2148,7 @@
       setTimeout(() => {
         if (state.screen === 'game') {
           state.modal = 'levelComplete';
+          PG.levelCompleted(state.level);
           AudioFX.levelWin();
           renderLevelCompleteOverlay();
         }
@@ -2967,11 +3218,6 @@
         AudioFX.click();
         startClassicGame(true);
       }, 'btn_retry_icon', 24);
-    }
-
-    // First-time short tutorial overlay (only shown once for new players)
-    if (!state.tutorialDone && state.tutorialStep >= 0 && !state.modal) {
-      drawTutorialOverlay(ctx);
     }
 
     // Currently dragged block (lifted slightly above finger/pointer with full grid scale!)
@@ -4269,6 +4515,47 @@
     coinBar.appendChild(coinTxt);
     card.insertBefore(coinBar, scroll);
 
+    // 1. Optional Extra Coins Rewarded Ad card (shown only when platform supports rewarded ads)
+    if (RewardedAdManager.isSupported()) {
+      const adCard = document.createElement('div');
+      adCard.className = 'item-card';
+      adCard.style.cssText = 'border-color:#c97f08; background:#fff6d6;';
+      const thumb = document.createElement('div');
+      thumb.className = 'item-thumb';
+      thumb.appendChild(createSpriteCanvas('icon_coin', 48));
+      const info = document.createElement('div');
+      info.className = 'item-info';
+      info.innerHTML = `<div class="item-name">Free Bonus Coins</div><div class="item-desc"><b>+100 Coins</b> • Optional video ad</div>`;
+      const adBtn = document.createElement('button');
+      adBtn.type = 'button';
+      adBtn.className = 'item-action-btn gold';
+      adBtn.textContent = '🎬 Watch Ad – Get 100 Coins';
+      adBtn.addEventListener('click', () => {
+        if (RewardedAdManager.isBusy()) return;
+        adBtn.disabled = true;
+        adBtn.textContent = '🎬 Loading...';
+        const txId = RewardedAdManager.makeTxId('extra-coins');
+        RewardedAdManager.request('extra_coins_100', txId, {
+          onRewarded: () => {
+            state.coins += 100;
+            state.topBarPop.coins = 1;
+            saveNow();
+            AudioFX.buy();
+            showToast('+100 Coins!');
+            coinTxt.textContent = `${state.coins} Coins`;
+            adBtn.disabled = false;
+            adBtn.textContent = '🎬 Watch Ad – Get 100 Coins';
+          },
+          onFailedOrCancelled: () => {
+            adBtn.disabled = false;
+            adBtn.textContent = '🎬 Watch Ad – Get 100 Coins';
+          },
+        });
+      });
+      adCard.append(thumb, info, adBtn);
+      scroll.appendChild(adCard);
+    }
+
     SHOP_ITEMS.forEach(item => {
       const isFenceUnlock = item.id === 'fence';
       const fenceOwned = isFenceUnlock && state.owned.includes('fence');
@@ -4624,6 +4911,43 @@
           showUpgradeShowcase(item, oldLvl, newLvl, cost.perk);
         });
         upgBox.appendChild(upBtn);
+
+        // Optional rewarded video for +50% extra upgrade materials (one-time per building level)
+        const bonusTxId = `upg-bonus-${item.id}-lv${lvl}-${activeInst ? activeInst.uid : 0}`;
+        if (RewardedAdManager.isSupported() && !RewardedAdManager.hasClaimedTx(bonusTxId)) {
+          const bCoins = Math.ceil(cost.coins * 0.5);
+          const bWood = Math.ceil(cost.wood * 0.5);
+          const bFlowers = Math.ceil(cost.flowers * 0.5);
+          const bonusBtn = document.createElement('button');
+          bonusBtn.type = 'button';
+          bonusBtn.className = 'item-action-btn';
+          bonusBtn.style.cssText = 'justify-content:center; width:100%; font-size:13px;';
+          bonusBtn.textContent = `🎬 Watch Ad – Bonus Materials`;
+          bonusBtn.addEventListener('click', () => {
+            if (RewardedAdManager.isBusy()) return;
+            bonusBtn.disabled = true;
+            bonusBtn.textContent = '🎬 Loading...';
+            RewardedAdManager.request('upgrade_materials_50', bonusTxId, {
+              onRewarded: () => {
+                state.coins += bCoins;
+                state.wood += bWood;
+                state.flowers += bFlowers;
+                state.topBarPop.coins = 1;
+                state.topBarPop.wood = 1;
+                state.topBarPop.flowers = 1;
+                saveNow();
+                AudioFX.buy();
+                showToast(`+${bCoins}c +${bWood}w +${bFlowers}f materials!`);
+                openBuildingModal(item.id, activeInst);
+              },
+              onFailedOrCancelled: () => {
+                bonusBtn.disabled = false;
+                bonusBtn.textContent = `🎬 Watch Ad – Bonus Materials`;
+              },
+            });
+          });
+          upgBox.appendChild(bonusBtn);
+        }
       }
       scroll.appendChild(upgBox);
     }
@@ -4677,8 +5001,8 @@
     perk.innerHTML = `<div><div class="s-label">New Upgrade Perk</div><div class="s-sub">${perkText}</div></div>`;
     scroll.appendChild(perk);
 
-    // Optional Rewarded Ad button (hidden when ADS_ENABLED is false or on 5-min cooldown)
-    const canShowUpgradeAd = ADS_ENABLED && (Date.now() - CG.lastUpgradeAdAt >= UPGRADE_AD_COOLDOWN_MS);
+    // Optional Rewarded Ad button (shown only when platform supports rewarded ads & off 5-min cooldown)
+    const canShowUpgradeAd = PG.isRewardedSupported() && (Date.now() - PG.lastUpgradeAdAt >= UPGRADE_AD_COOLDOWN_MS);
     if (canShowUpgradeAd) {
       let upgradeRewardClaimed = false;
       const adBtn = document.createElement('button');
@@ -4687,15 +5011,15 @@
       adBtn.style.cssText = 'justify-content:center; width:100%; margin-top:4px;';
       adBtn.textContent = '🎬 Watch ad for 50 coins';
       adBtn.addEventListener('click', () => {
-        if (upgradeRewardClaimed || CG.adInProgress) return;
+        if (upgradeRewardClaimed || PG.adInProgress) return;
         adBtn.disabled = true;
         adBtn.textContent = '🎬 Loading ad...';
-        CG.requestAd(
-          'rewarded',
+        PG.showRewarded(
+          'upgrade_bonus_50',
           () => {
             if (!upgradeRewardClaimed) {
               upgradeRewardClaimed = true;
-              CG.lastUpgradeAdAt = Date.now();
+              PG.lastUpgradeAdAt = Date.now();
               state.coins += 50;
               saveNow();
               AudioFX.buy();
@@ -4930,7 +5254,7 @@
       cell.appendChild(createSpriteCanvas(r.sprite, 36));
       const rLbl = document.createElement('div');
       rLbl.style.cssText = 'font-size:11px; font-weight:800; color:#6b3b19; text-align:center; line-height:1.15;';
-      rLbl.textContent = r.day === 7 ? '200🪙 10🪵 10🌸' : r.label.replace(' Coins', '🪙').replace(' Wood', '🪵').replace(' Flowers', '🌸');
+      rLbl.textContent = r.day === 7 ? '700🪙 + Gift' : `${r.coins}🪙`;
       cell.appendChild(rLbl);
       grid.appendChild(cell);
     });
@@ -4938,43 +5262,90 @@
 
     if (ready) {
       let claiming = false;
-      const claimBtn = document.createElement('button');
-      claimBtn.type = 'button';
-      claimBtn.className = 'item-action-btn gold';
-      claimBtn.style.cssText = 'width:100%; justify-content:center; font-size:17px;';
-      claimBtn.textContent = 'Claim Gift';
-      claimBtn.addEventListener('click', () => {
-        if (claiming) return;
+      const grantDailyReward = (multiplier) => {
         const nowKey = getTodayKey();
         if (!canClaimDailyGift(nowKey)) {
-          claimBtn.disabled = true;
           openDailyGiftModal();
           return;
         }
-        claiming = true;
-        claimBtn.disabled = true;
-        const claimedDay = normalizeDailyGift(state.dailyGift).day;
-        const reward = DAILY_GIFT_REWARDS[claimedDay - 1];
+        const gPrev = normalizeDailyGift(state.dailyGift);
+        const claimedDay = gPrev.day;
+        const base = DAILY_GIFT_REWARDS[claimedDay - 1];
+        const reward = {
+          day: base.day,
+          coins: base.coins * multiplier,
+          wood: base.wood * multiplier,
+          flowers: base.flowers * multiplier,
+          sprite: base.sprite,
+          label: multiplier === 2
+            ? `${base.coins * 2} Coins${base.wood ? ` + ${base.wood * 2} Wood` : ''}${base.flowers ? ` + ${base.flowers * 2} Flowers` : ''} (2X!)`
+            : base.label,
+        };
+        const history = Array.isArray(gPrev.history) ? gPrev.history.slice(-13) : [];
+        history.push({ date: nowKey, day: claimedDay, multiplier, coins: reward.coins, wood: reward.wood, flowers: reward.flowers });
         // Update date & day BEFORE saving so fast taps/refreshes can never double-claim
         state.dailyGift = {
           lastClaimDate: nowKey,
           day: (claimedDay % 7) + 1,
-          totalClaimed: (state.dailyGift.totalClaimed || 0) + 1,
+          totalClaimed: (gPrev.totalClaimed || 0) + 1,
+          history,
         };
         if (reward.coins) state.coins += reward.coins;
         if (reward.wood) state.wood += reward.wood;
         if (reward.flowers) state.flowers += reward.flowers;
         saveNow();
         AudioFX.levelWin();
-        // Trigger canvas sparkles & top-bar pop feedback
         spawnSparkle(STAGE_W / 2, 320, 1.4);
         if (reward.coins) state.topBarPop.coins = 1;
         if (reward.wood) state.topBarPop.wood = 1;
         if (reward.flowers) state.topBarPop.flowers = 1;
         openDailyGiftModal(reward);
         showToast(`+${reward.label}!`);
+      };
+
+      const claimBtn = document.createElement('button');
+      claimBtn.type = 'button';
+      claimBtn.className = 'item-action-btn';
+      claimBtn.style.cssText = 'width:100%; justify-content:center; font-size:16px;';
+      claimBtn.textContent = 'Claim Reward';
+      claimBtn.addEventListener('click', () => {
+        if (claiming || RewardedAdManager.isBusy()) return;
+        claiming = true;
+        claimBtn.disabled = true;
+        grantDailyReward(1);
       });
       scroll.appendChild(claimBtn);
+
+      if (RewardedAdManager.isSupported()) {
+        const doubleBtn = document.createElement('button');
+        doubleBtn.type = 'button';
+        doubleBtn.className = 'item-action-btn gold';
+        doubleBtn.style.cssText = 'width:100%; justify-content:center; font-size:15px; margin-top:6px;';
+        doubleBtn.textContent = '🎬 Watch Ad – Double Reward';
+        doubleBtn.addEventListener('click', () => {
+          if (claiming || RewardedAdManager.isBusy()) return;
+          const nowKey = getTodayKey();
+          if (!canClaimDailyGift(nowKey)) {
+            openDailyGiftModal();
+            return;
+          }
+          doubleBtn.disabled = true;
+          doubleBtn.textContent = '🎬 Loading...';
+          const txId = `daily-2x-${nowKey}`;
+          RewardedAdManager.request('daily_2x', txId, {
+            onRewarded: () => {
+              claiming = true;
+              claimBtn.disabled = true;
+              grantDailyReward(2);
+            },
+            onFailedOrCancelled: () => {
+              doubleBtn.disabled = false;
+              doubleBtn.textContent = '🎬 Watch Ad – Double Reward';
+            },
+          });
+        });
+        scroll.appendChild(doubleBtn);
+      }
     } else {
       const box = document.createElement('div');
       box.className = 'settings-row';
@@ -5170,8 +5541,8 @@
       yesBtn.style.cssText = 'flex:1; justify-content:center;';
       yesBtn.textContent = 'Yes, Reset';
       yesBtn.addEventListener('click', () => {
+        PG.storageDelete(SAVE_KEY);
         localStorage.removeItem(SAVE_KEY);
-        CG.dataRemove(SAVE_KEY);
         const fresh = defaultSave();
         Object.assign(state, fresh, {
           board: createEmptyBoard(),
@@ -5211,9 +5582,9 @@
         clearOverlayDOM();
         startClassicGame(true);
       };
-      // Midgame ad after every 3rd level completion (shared 3-min timer; skipped if rewarded watched this level)
-      if (!rewardedClaimed && state.levelsCompleted > 0 && state.levelsCompleted % 3 === 0) {
-        CG.tryMidgameAd(`level-${state.levelsCompleted}`, proceed);
+      // Interstitial at natural break (level complete -> next level); Bridge manages pacing
+      if (!rewardedClaimed) {
+        PG.showInterstitial('level_completed', proceed);
       } else {
         proceed();
       }
@@ -5256,35 +5627,48 @@
       scroll.appendChild(bNote);
     }
 
-    // Optional Rewarded Ad button (hidden completely when ADS_ENABLED is false!)
-    if (ADS_ENABLED) {
+    // Optional Rewarded Ad button: double level rewards (only when platform supports rewarded ads)
+    const levelTxId = `level-2x-${state.levelsCompleted}-${state.mode}`;
+    if (RewardedAdManager.isSupported() && !RewardedAdManager.hasClaimedTx(levelTxId)) {
       const adBtn = document.createElement('button');
       adBtn.type = 'button';
       adBtn.className = 'item-action-btn gold';
       adBtn.style.cssText = 'width:100%; justify-content:center; margin-top:4px;';
-      adBtn.textContent = '🎬 Watch ad for 100 coins';
+      adBtn.textContent = '🎬 Watch Ad – Double Rewards';
       adBtn.addEventListener('click', () => {
-        if (rewardedClaimed || CG.adInProgress) return;
+        if (rewardedClaimed || RewardedAdManager.isBusy()) return;
         adBtn.disabled = true;
         adBtn.textContent = '🎬 Loading ad...';
-        CG.requestAd(
-          'rewarded',
-          () => {
+        RewardedAdManager.request('level_double', levelTxId, {
+          onRewarded: () => {
             if (!rewardedClaimed) {
               rewardedClaimed = true;
-              state.coins += 100;
+              const ec = state.lastReward.coins || 0;
+              const ef = state.lastReward.flowers || 0;
+              const ew = state.lastReward.wood || 0;
+              state.coins += ec;
+              state.flowers += ef;
+              state.wood += ew;
+              state.lastReward.coins = ec * 2;
+              state.lastReward.flowers = ef * 2;
+              state.lastReward.wood = ew * 2;
               saveNow();
               AudioFX.buy();
-              showToast('+100 bonus coins!');
+              showToast(`Doubled! +${ec}c +${ef}f +${ew}w`);
+              rewards.innerHTML = `
+                <div class="stat-pill"><div class="st-val">+${state.lastReward.coins}</div><div class="st-lbl">Coins</div></div>
+                <div class="stat-pill"><div class="st-val">+${state.lastReward.flowers}</div><div class="st-lbl">Flowers</div></div>
+                <div class="stat-pill"><div class="st-val">+${state.lastReward.wood}</div><div class="st-lbl">Wood</div></div>
+              `;
             }
             adBtn.className = 'item-action-btn owned';
-            adBtn.textContent = 'Claimed +100 Coins ✓';
+            adBtn.textContent = 'Rewards Doubled (2X) ✓';
           },
-          () => {
+          onFailedOrCancelled: () => {
             adBtn.disabled = false;
-            adBtn.textContent = '🎬 Watch ad for 100 coins';
-          }
-        );
+            adBtn.textContent = '🎬 Watch Ad – Double Rewards';
+          },
+        });
       });
       scroll.appendChild(adBtn);
     }
@@ -5320,6 +5704,9 @@
   }
 
   function renderBoardFullOverlay() {
+    PG.boardFullCount += 1;
+    const isEligibleForInterstitial = PG.boardFullCount >= 2;
+    let retrying = false;
     const vDef = VILLAGERS[state.quest?.villager || 'fox'];
     const { scroll } = makePopupShell('Board Full', () => {
       state.modal = null;
@@ -5356,14 +5743,28 @@
     retryBtn.style.justifyContent = 'center';
     retryBtn.textContent = 'Try Again';
     retryBtn.addEventListener('click', () => {
+      if (retrying || PG.adInProgress) return;
+      retrying = true;
+      retryBtn.disabled = true;
       AudioFX.click();
+      console.log('[ADS] Try Again clicked | boardFullCount:', PG.boardFullCount);
+      let restarted = false;
       const restart = () => {
+        if (restarted) return;
+        restarted = true;
+        console.log('[ADS] Puzzle restarted');
         state.modal = null;
         clearOverlayDOM();
         if (state.mode === 'daily') startDailyGame();
         else startClassicGame(true);
       };
-      CG.tryMidgameAd('board-full-retry', restart);
+      // First game-over: no ad. Second+ eligible game-over: let Playgama Bridge decide via its built-in delay.
+      console.log('[ADS] Interstitial eligibility:', isEligibleForInterstitial, '| supported:', PG.isInterstitialSupported(), '| boardFullCount:', PG.boardFullCount, '| minDelay:', PG.bridge?.advertisement?.minimumDelayBetweenInterstitial);
+      if (isEligibleForInterstitial) {
+        PG.showInterstitial('board_full', restart);
+      } else {
+        restart();
+      }
     });
 
     const homeBtn = document.createElement('button');
@@ -5417,7 +5818,7 @@
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     state.hasInteracted = true;
     AudioFX.unlock();
-    if (!state.musicMuted && !CG.platformMuted) AudioFX.startMusic();
+    if (!state.musicMuted && !PG.platformMuted && !PG.platformPaused) AudioFX.startMusic();
     const pos = getCanvasPos(e);
     try { canvas.setPointerCapture(e.pointerId); } catch {}
 
@@ -5800,128 +6201,6 @@
     if (!state.muted) AudioFX.click();
   }
 
-  function finishTutorial() {
-    state.tutorialDone = true;
-    state.tutorialStep = -1;
-    saveNow();
-  }
-
-  function drawTutorialOverlay(ctx) {
-    const step = state.tutorialStep;
-    const pulse = 0.5 + 0.5 * Math.sin(state.time * 5.2);
-
-    const drawGlowRect = (x, y, w, h, r = 16) => {
-      ctx.save();
-      ctx.strokeStyle = `rgba(255, 224, 102, ${0.65 + pulse * 0.35})`;
-      ctx.lineWidth = 5 + pulse * 3;
-      ctx.shadowColor = '#ffd43b';
-      ctx.shadowBlur = 14;
-      ctx.beginPath();
-      ctx.roundRect(x, y, w, h, r);
-      ctx.stroke();
-      ctx.restore();
-    };
-
-    if (step === 0) {
-      // Animated hand dragging first available tray block onto the board
-      const tm = getTrayMetrics();
-      let srcSlot = tm.slots[0];
-      for (let i = 0; i < 3; i++) {
-        if (state.tray[i]) { srcSlot = tm.slots[i]; break; }
-      }
-      const sx = srcSlot.x + srcSlot.w / 2;
-      const sy = srcSlot.y + srcSlot.h / 2 + 8;
-      const ex = LAYOUT.gridX + LAYOUT.gridW * 0.5;
-      const ey = LAYOUT.gridY + LAYOUT.gridH * 0.52;
-
-      const cycle = (state.time * 0.72) % 1;
-      const t = cycle < 0.75 ? (cycle / 0.75) : 1;
-      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      const hx = sx + (ex - sx) * ease;
-      const hy = sy + (ey - sy) * ease;
-      const alpha = cycle < 0.1 ? cycle / 0.1 : cycle > 0.85 ? (1 - cycle) / 0.15 : 1;
-
-      if (!state.drag) {
-        drawGlowRect(srcSlot.x - 2, srcSlot.y - 2, srcSlot.w + 4, srcSlot.h + 4, 14);
-        ctx.save();
-        ctx.globalAlpha = alpha * 0.9;
-        ctx.strokeStyle = 'rgba(255, 243, 191, 0.85)';
-        ctx.lineWidth = 4;
-        ctx.setLineDash([8, 8]);
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(ex, ey);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.restore();
-
-        // Animated hand pointer
-        ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.translate(hx, hy);
-        ctx.scale(cycle > 0.12 && cycle < 0.78 ? 0.92 : 1.05, cycle > 0.12 && cycle < 0.78 ? 0.92 : 1.05);
-        ctx.font = '46px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.shadowColor = 'rgba(0,0,0,0.45)';
-        ctx.shadowBlur = 8;
-        ctx.fillText('👆', 4, 10);
-        ctx.restore();
-      }
-    } else if (step === 1) {
-      // Highlight the row closest to full on the board
-      let bestRow = 3;
-      let bestCount = -1;
-      for (let r = 0; r < GRID_N; r++) {
-        const cnt = state.board[r].filter(Boolean).length;
-        if (cnt > bestCount && cnt < GRID_N) { bestCount = cnt; bestRow = r; }
-      }
-      const ry = LAYOUT.gridY + bestRow * LAYOUT.cellH;
-      drawGlowRect(LAYOUT.gridX - 3, ry - 3, LAYOUT.gridW + 6, LAYOUT.cellH + 6, 12);
-    } else if (step === 2) {
-      // Highlight the villager request banner
-      drawGlowRect(22, 128, 496, 108, 20);
-    }
-
-    // Compact hint banner (every message strictly under 8 words)
-    const messages = [
-      'Drag a block onto the board!',
-      'Fill a line to clear it!',
-      'Finish the request to win!',
-    ];
-    const barY = step === 2 ? 250 : 238;
-    ctx.save();
-    ctx.fillStyle = 'rgba(60, 30, 12, 0.92)';
-    ctx.strokeStyle = '#ffd43b';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.roundRect(24, barY, 492, 54, 16);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-
-    drawOutlinedText(ctx, messages[step] || '', step === 0 ? 222 : 176, barY + 27, 16, '#fff9eb', '#3d1c09', 'center', 3);
-
-    // Skip button (always available on every step)
-    drawCanvasButton(ctx, 'tut_skip', 'btn_yellow', 424, barY + 6, 82, 42, 'Skip', () => {
-      AudioFX.click();
-      finishTutorial();
-    }, null, 15);
-
-    // Next / Got it button on steps 1 & 2
-    if (step === 1) {
-      drawCanvasButton(ctx, 'tut_next', 'btn_green', 332, barY + 6, 86, 42, 'Next', () => {
-        AudioFX.click();
-        state.tutorialStep = 2;
-      }, null, 15);
-    } else if (step === 2) {
-      drawCanvasButton(ctx, 'tut_done', 'btn_green', 326, barY + 6, 92, 42, 'Got it!', () => {
-        AudioFX.click();
-        finishTutorial();
-      }, null, 15);
-    }
-  }
-
   // Pause background music when tab is hidden; resume when visible (if Music On & already interacted)
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -5940,8 +6219,8 @@
     const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 1 / 60;
     lastTs = ts;
 
-    if (!CG.adPaused) updateFX(dt);
-    syncCGGameplayState();
+    if (!PG.platformPaused && !PG.adInProgress) updateFX(dt);
+    PG.syncGameplayState();
 
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, STAGE_W, STAGE_H);
@@ -5954,35 +6233,30 @@
     requestAnimationFrame(frame);
   }
 
-  // Boot: init CrazyGames SDK v3 safely -> migrate/load SDK Data without overwriting -> load assets
+  // Boot: await Playgama Bridge init -> load/migrate save via Bridge Storage -> load assets -> send game_ready once
   initLeaves();
   (async () => {
-    await CG.init();
+    await PG.init();
     try {
-      const sdkRaw = CG.dataGet(SAVE_KEY);
+      const bridgeRaw = await PG.storageGet(SAVE_KEY);
       const localRaw = localStorage.getItem(SAVE_KEY);
-      if (sdkRaw) {
-        // Restore cloud save from CrazyGames SDK Data module
-        const parsed = JSON.parse(sdkRaw);
-        const isReturning = Boolean(parsed.tutorialDone || parsed.levelsCompleted > 0 || parsed.totalBlocks > 0 || (Array.isArray(parsed.owned) && parsed.owned.length > 0) || parsed.score > 0);
+      if (bridgeRaw) {
+        const parsed = typeof bridgeRaw === 'string' ? JSON.parse(bridgeRaw) : bridgeRaw;
         Object.assign(state, defaultSave(), parsed);
-        state.tutorialDone = isReturning;
         state.dailyGift = normalizeDailyGift(state.dailyGift);
-        localStorage.setItem(SAVE_KEY, sdkRaw);
       } else if (localRaw) {
-        // Migrate existing localStorage save into SDK Data without overwriting existing data
-        CG.dataSet(SAVE_KEY, localRaw);
+        // One-time migration from legacy localStorage save into Bridge Storage without losing progress
+        const parsed = JSON.parse(localRaw);
+        Object.assign(state, defaultSave(), parsed);
+        state.dailyGift = normalizeDailyGift(state.dailyGift);
+        PG.storageSet(SAVE_KEY, localRaw);
       }
     } catch {}
-    CG.loadingStart();
+    PG.loadingStart();
     loadAllAssets(() => {
-      CG.loadingStop();
-      // New players go straight into Level 1 with the short one-time tutorial; returning players see Home
-      if (!state.tutorialDone) {
-        state.tutorialStep = 0;
-        startClassicGame(true);
-      }
+      PG.loadingStop();
       requestAnimationFrame(frame);
+      PG.sendGameReadyOnce();
     });
   })();
 })();

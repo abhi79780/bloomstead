@@ -1,0 +1,24 @@
+{
+  "advertisement": {
+    "minimumDelayBetweenInterstitial": 60,
+    "interstitial": {
+      "disable": false,
+      "preloadOnStart": "board_full",
+      "placementFallback": "level_completed",
+      "placements": [
+        { "id": "level_completed" },
+        { "id": "board_full" }
+      ]
+    },
+    "rewarded": {
+      "disable": false,
+      "placementFallback": "extra_coins_100",
+      "placements": [
+        { "id": "extra_coins_100" },
+        { "id": "daily_2x" },
+        { "id": "upgrade_materials_50" },
+        { "id": "level_double" }
+      ]
+    }
+  }
+}
