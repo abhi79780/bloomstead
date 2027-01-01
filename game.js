@@ -679,6 +679,7 @@
       levelsCompleted: 0,
       dailyCompleted: {},
       dailyGift: { lastClaimDate: '', day: 1, totalClaimed: 0 },
+      tutorialDone: false,
       owned: [],
       buildingLevels: {},
       windmillLastCollect: 0,
@@ -702,9 +703,11 @@
       const raw = localStorage.getItem(SAVE_KEY);
       if (!raw) return defaultSave();
       const parsed = JSON.parse(raw);
+      const isReturning = Boolean(parsed.tutorialDone || parsed.levelsCompleted > 0 || parsed.totalBlocks > 0 || (Array.isArray(parsed.owned) && parsed.owned.length > 0) || parsed.score > 0);
       return {
         ...defaultSave(),
         ...parsed,
+        tutorialDone: isReturning,
         buildingLevels: parsed.buildingLevels && typeof parsed.buildingLevels === 'object' ? parsed.buildingLevels : {},
         itemTimers: parsed.itemTimers && typeof parsed.itemTimers === 'object' ? parsed.itemTimers : {},
         dailyGift: normalizeDailyGift(parsed.dailyGift),
@@ -729,6 +732,7 @@
         levelsCompleted: state.levelsCompleted,
         dailyCompleted: state.dailyCompleted,
         dailyGift: state.dailyGift,
+        tutorialDone: Boolean(state.tutorialDone),
         owned: state.owned,
         buildingLevels: state.buildingLevels,
         windmillLastCollect: state.windmillLastCollect,
@@ -774,6 +778,8 @@
     levelsCompleted: saved.levelsCompleted,
     dailyCompleted: saved.dailyCompleted || {},
     dailyGift: normalizeDailyGift(saved.dailyGift),
+    tutorialDone: Boolean(saved.tutorialDone),
+    tutorialStep: -1, // -1 inactive | 0 drag | 1 line clear | 2 villager request
     owned: Array.isArray(saved.owned) ? saved.owned : [],
     buildingLevels: saved.buildingLevels || {},
     windmillLastCollect: saved.windmillLastCollect || 0,
@@ -1765,6 +1771,9 @@
     state.score += block.shape.length * 5;
     if (state.score > state.bestScore) state.bestScore = state.score;
     AudioFX.snap();
+    if (!state.tutorialDone && state.tutorialStep === 0) {
+      state.tutorialStep = 1;
+    }
 
     // Check full rows and columns
     const clearRows = [];
@@ -1780,6 +1789,9 @@
 
     const lines = clearRows.length + clearCols.length;
     if (lines > 0) {
+      if (!state.tutorialDone && state.tutorialStep === 1) {
+        state.tutorialStep = 2;
+      }
       const toClear = new Set();
       clearRows.forEach(r => { for (let c = 0; c < GRID_N; c++) toClear.add(`${r},${c}`); });
       clearCols.forEach(c => { for (let r = 0; r < GRID_N; r++) toClear.add(`${r},${c}`); });
@@ -2955,6 +2967,11 @@
         AudioFX.click();
         startClassicGame(true);
       }, 'btn_retry_icon', 24);
+    }
+
+    // First-time short tutorial overlay (only shown once for new players)
+    if (!state.tutorialDone && state.tutorialStep >= 0 && !state.modal) {
+      drawTutorialOverlay(ctx);
     }
 
     // Currently dragged block (lifted slightly above finger/pointer with full grid scale!)
@@ -5783,6 +5800,128 @@
     if (!state.muted) AudioFX.click();
   }
 
+  function finishTutorial() {
+    state.tutorialDone = true;
+    state.tutorialStep = -1;
+    saveNow();
+  }
+
+  function drawTutorialOverlay(ctx) {
+    const step = state.tutorialStep;
+    const pulse = 0.5 + 0.5 * Math.sin(state.time * 5.2);
+
+    const drawGlowRect = (x, y, w, h, r = 16) => {
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 224, 102, ${0.65 + pulse * 0.35})`;
+      ctx.lineWidth = 5 + pulse * 3;
+      ctx.shadowColor = '#ffd43b';
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    if (step === 0) {
+      // Animated hand dragging first available tray block onto the board
+      const tm = getTrayMetrics();
+      let srcSlot = tm.slots[0];
+      for (let i = 0; i < 3; i++) {
+        if (state.tray[i]) { srcSlot = tm.slots[i]; break; }
+      }
+      const sx = srcSlot.x + srcSlot.w / 2;
+      const sy = srcSlot.y + srcSlot.h / 2 + 8;
+      const ex = LAYOUT.gridX + LAYOUT.gridW * 0.5;
+      const ey = LAYOUT.gridY + LAYOUT.gridH * 0.52;
+
+      const cycle = (state.time * 0.72) % 1;
+      const t = cycle < 0.75 ? (cycle / 0.75) : 1;
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const hx = sx + (ex - sx) * ease;
+      const hy = sy + (ey - sy) * ease;
+      const alpha = cycle < 0.1 ? cycle / 0.1 : cycle > 0.85 ? (1 - cycle) / 0.15 : 1;
+
+      if (!state.drag) {
+        drawGlowRect(srcSlot.x - 2, srcSlot.y - 2, srcSlot.w + 4, srcSlot.h + 4, 14);
+        ctx.save();
+        ctx.globalAlpha = alpha * 0.9;
+        ctx.strokeStyle = 'rgba(255, 243, 191, 0.85)';
+        ctx.lineWidth = 4;
+        ctx.setLineDash([8, 8]);
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        // Animated hand pointer
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(hx, hy);
+        ctx.scale(cycle > 0.12 && cycle < 0.78 ? 0.92 : 1.05, cycle > 0.12 && cycle < 0.78 ? 0.92 : 1.05);
+        ctx.font = '46px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.shadowColor = 'rgba(0,0,0,0.45)';
+        ctx.shadowBlur = 8;
+        ctx.fillText('👆', 4, 10);
+        ctx.restore();
+      }
+    } else if (step === 1) {
+      // Highlight the row closest to full on the board
+      let bestRow = 3;
+      let bestCount = -1;
+      for (let r = 0; r < GRID_N; r++) {
+        const cnt = state.board[r].filter(Boolean).length;
+        if (cnt > bestCount && cnt < GRID_N) { bestCount = cnt; bestRow = r; }
+      }
+      const ry = LAYOUT.gridY + bestRow * LAYOUT.cellH;
+      drawGlowRect(LAYOUT.gridX - 3, ry - 3, LAYOUT.gridW + 6, LAYOUT.cellH + 6, 12);
+    } else if (step === 2) {
+      // Highlight the villager request banner
+      drawGlowRect(22, 128, 496, 108, 20);
+    }
+
+    // Compact hint banner (every message strictly under 8 words)
+    const messages = [
+      'Drag a block onto the board!',
+      'Fill a line to clear it!',
+      'Finish the request to win!',
+    ];
+    const barY = step === 2 ? 250 : 238;
+    ctx.save();
+    ctx.fillStyle = 'rgba(60, 30, 12, 0.92)';
+    ctx.strokeStyle = '#ffd43b';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(24, barY, 492, 54, 16);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    drawOutlinedText(ctx, messages[step] || '', step === 0 ? 222 : 176, barY + 27, 16, '#fff9eb', '#3d1c09', 'center', 3);
+
+    // Skip button (always available on every step)
+    drawCanvasButton(ctx, 'tut_skip', 'btn_yellow', 424, barY + 6, 82, 42, 'Skip', () => {
+      AudioFX.click();
+      finishTutorial();
+    }, null, 15);
+
+    // Next / Got it button on steps 1 & 2
+    if (step === 1) {
+      drawCanvasButton(ctx, 'tut_next', 'btn_green', 332, barY + 6, 86, 42, 'Next', () => {
+        AudioFX.click();
+        state.tutorialStep = 2;
+      }, null, 15);
+    } else if (step === 2) {
+      drawCanvasButton(ctx, 'tut_done', 'btn_green', 326, barY + 6, 92, 42, 'Got it!', () => {
+        AudioFX.click();
+        finishTutorial();
+      }, null, 15);
+    }
+  }
+
   // Pause background music when tab is hidden; resume when visible (if Music On & already interacted)
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -5825,7 +5964,9 @@
       if (sdkRaw) {
         // Restore cloud save from CrazyGames SDK Data module
         const parsed = JSON.parse(sdkRaw);
+        const isReturning = Boolean(parsed.tutorialDone || parsed.levelsCompleted > 0 || parsed.totalBlocks > 0 || (Array.isArray(parsed.owned) && parsed.owned.length > 0) || parsed.score > 0);
         Object.assign(state, defaultSave(), parsed);
+        state.tutorialDone = isReturning;
         state.dailyGift = normalizeDailyGift(state.dailyGift);
         localStorage.setItem(SAVE_KEY, sdkRaw);
       } else if (localRaw) {
@@ -5836,6 +5977,11 @@
     CG.loadingStart();
     loadAllAssets(() => {
       CG.loadingStop();
+      // New players go straight into Level 1 with the short one-time tutorial; returning players see Home
+      if (!state.tutorialDone) {
+        state.tutorialStep = 0;
+        startClassicGame(true);
+      }
       requestAnimationFrame(frame);
     });
   })();
