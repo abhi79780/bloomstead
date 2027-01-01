@@ -40,6 +40,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  touch-action: none;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
@@ -52,6 +53,7 @@ body {
   aspect-ratio: 9 / 16;
   overflow: hidden;
   background: #2f5b1e;
+  touch-action: none;
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65), 0 0 0 3px rgba(92, 48, 20, 0.55);
   border-radius: 16px;
 }
@@ -155,12 +157,15 @@ body {
 }
 
 .sprite-close-btn {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border: none;
   background: transparent;
   padding: 0;
   cursor: pointer;
+  touch-action: manipulation;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -251,12 +256,15 @@ body {
 
 .item-action-btn {
   flex-shrink: 0;
+  min-height: 44px;
+  min-width: 44px;
   border: 2.5px solid var(--wood-dark);
   border-radius: 12px;
   padding: 8px 12px;
   font-size: 13px;
   font-weight: 900;
   cursor: pointer;
+  touch-action: manipulation;
   color: #fff;
   text-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.35);
   background: linear-gradient(180deg, #88d636 0%, #55a217 100%);

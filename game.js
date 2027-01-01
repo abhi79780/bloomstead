@@ -12,6 +12,8 @@
   const GRID_N = 8;
   const SAVE_KEY = 'bloomstead_save_v1';
   const ADS_ENABLED = false; // Single switch: keep false for Basic Launch; set true for Full Launch
+  const AD_COOLDOWN_MS = 3 * 60 * 1000; // 3 minutes between any two ads AND no ad in first 3 min of session
+  const UPGRADE_AD_COOLDOWN_MS = 5 * 60 * 1000; // Upgrade rewarded ad allowed at most once every 5 minutes
 
   // --------------------------------------------------------------------------
   // 0. CRAZYGAMES SDK v3 WRAPPER (safe fallback if blocked/offline)
@@ -22,6 +24,8 @@
     gameplayActive: false,
     adInProgress: false,
     adPaused: false,
+    lastAdAt: Date.now(), // Shared timer: blocks ads for first 3 min of session AND 3 min after any ad
+    lastUpgradeAdAt: 0, // Upgrade rewarded ad timer: at most once every 5 minutes
     platformMuted: new URLSearchParams(window.location.search).get('muteAudio') === 'true',
     async init() {
       try {
@@ -133,6 +137,7 @@
       const finishOnce = (ok, errCode = null) => {
         if (done) return;
         done = true;
+        if (ok) this.lastAdAt = Date.now(); // Reset shared 3-min timer after any completed midgame or rewarded ad
         this.resumeAfterAd();
         if (ok) {
           if (onFinished) onFinished();
@@ -170,6 +175,20 @@
         showToast(errorMessages.other);
         finishOnce(false, 'other');
       }
+    },
+    tryMidgameAd(reason, onDone) {
+      if (!ADS_ENABLED) {
+        if (onDone) onDone();
+        return;
+      }
+      const elapsed = Date.now() - this.lastAdAt;
+      if (elapsed < AD_COOLDOWN_MS) {
+        console.log(`[CG Ad] skipped midgame (${reason}) — cooldown ${Math.ceil((AD_COOLDOWN_MS - elapsed) / 1000)}s left`);
+        if (onDone) onDone();
+        return;
+      }
+      console.log(`[CG Ad] trying midgame (${reason})`);
+      this.requestAd('midgame', onDone, onDone);
     },
   };
 
@@ -2294,7 +2313,17 @@
   // 9. CANVAS BUTTON / HITBOX HELPER
   // --------------------------------------------------------------------------
   function registerHitbox(id, x, y, w, h, action) {
-    state.hitboxes.push({ id, x, y, w, h, action });
+    // Guarantee every button's invisible tap area is at least 44x44 screen px (without changing visuals!)
+    const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
+    const scaleX = rect && rect.width > 0 ? rect.width / STAGE_W : 1;
+    const scaleY = rect && rect.height > 0 ? rect.height / STAGE_H : 1;
+    const minLogicalW = Math.min(84, 44 / Math.max(0.25, scaleX));
+    const minLogicalH = Math.min(84, 44 / Math.max(0.25, scaleY));
+    const ew = Math.max(w, minLogicalW);
+    const eh = Math.max(h, minLogicalH);
+    const ex = x - (ew - w) / 2;
+    const ey = y - (eh - h) / 2;
+    state.hitboxes.push({ id, x: ex, y: ey, w: ew, h: eh, vx: x, vy: y, vw: w, vh: h, action });
   }
 
   function drawCanvasButton(ctx, id, spriteKey, x, y, w, h, label, action, iconKey = null, fontSize = 23) {
@@ -4505,6 +4534,42 @@
     perk.innerHTML = `<div><div class="s-label">New Upgrade Perk</div><div class="s-sub">${perkText}</div></div>`;
     scroll.appendChild(perk);
 
+    // Optional Rewarded Ad button (hidden when ADS_ENABLED is false or on 5-min cooldown)
+    const canShowUpgradeAd = ADS_ENABLED && (Date.now() - CG.lastUpgradeAdAt >= UPGRADE_AD_COOLDOWN_MS);
+    if (canShowUpgradeAd) {
+      let upgradeRewardClaimed = false;
+      const adBtn = document.createElement('button');
+      adBtn.type = 'button';
+      adBtn.className = 'item-action-btn gold';
+      adBtn.style.cssText = 'justify-content:center; width:100%; margin-top:4px;';
+      adBtn.textContent = '🎬 Watch ad for 50 coins';
+      adBtn.addEventListener('click', () => {
+        if (upgradeRewardClaimed || CG.adInProgress) return;
+        adBtn.disabled = true;
+        adBtn.textContent = '🎬 Loading ad...';
+        CG.requestAd(
+          'rewarded',
+          () => {
+            if (!upgradeRewardClaimed) {
+              upgradeRewardClaimed = true;
+              CG.lastUpgradeAdAt = Date.now();
+              state.coins += 50;
+              saveNow();
+              AudioFX.buy();
+              showToast('+50 bonus coins!');
+            }
+            adBtn.className = 'item-action-btn owned';
+            adBtn.textContent = 'Claimed +50 Coins ✓';
+          },
+          () => {
+            adBtn.disabled = false;
+            adBtn.textContent = '🎬 Watch ad for 50 coins';
+          }
+        );
+      });
+      scroll.appendChild(adBtn);
+    }
+
     const okBtn = document.createElement('button');
     okBtn.type = 'button';
     okBtn.className = 'item-action-btn gold';
@@ -4844,9 +4909,9 @@
         clearOverlayDOM();
         startClassicGame(true);
       };
-      // Midgame ad after every 3rd level completion, ONLY if ADS_ENABLED and NO rewarded ad was watched this level
-      if (ADS_ENABLED && !rewardedClaimed && state.levelsCompleted > 0 && state.levelsCompleted % 3 === 0) {
-        CG.requestAd('midgame', proceed, proceed);
+      // Midgame ad after every 3rd level completion (shared 3-min timer; skipped if rewarded watched this level)
+      if (!rewardedClaimed && state.levelsCompleted > 0 && state.levelsCompleted % 3 === 0) {
+        CG.tryMidgameAd(`level-${state.levelsCompleted}`, proceed);
       } else {
         proceed();
       }
@@ -4990,10 +5055,13 @@
     retryBtn.textContent = 'Try Again';
     retryBtn.addEventListener('click', () => {
       AudioFX.click();
-      state.modal = null;
-      clearOverlayDOM();
-      if (state.mode === 'daily') startDailyGame();
-      else startClassicGame(true);
+      const restart = () => {
+        state.modal = null;
+        clearOverlayDOM();
+        if (state.mode === 'daily') startDailyGame();
+        else startClassicGame(true);
+      };
+      CG.tryMidgameAd('board-full-retry', restart);
     });
 
     const homeBtn = document.createElement('button');
@@ -5019,8 +5087,11 @@
   const canvas = document.getElementById('game-canvas');
   const ctx = canvas.getContext('2d');
 
+  const TAP_SLOP_SCREEN_PX = 12; // Movement under 12 screen px is treated as a tap, not a drag
+
   function getCanvasPos(e) {
     const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
     return {
       x: (e.clientX - rect.left) * (STAGE_W / rect.width),
       y: (e.clientY - rect.top) * (STAGE_H / rect.height),
@@ -5041,11 +5112,12 @@
 
   canvas.addEventListener('pointerdown', e => {
     if (state.modal) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     state.hasInteracted = true;
     AudioFX.unlock();
-    if (!state.musicMuted) AudioFX.startMusic();
+    if (!state.musicMuted && !CG.platformMuted) AudioFX.startMusic();
     const pos = getCanvasPos(e);
-    canvas.setPointerCapture(e.pointerId);
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
 
     // Check tray drag & Barn hold slot drag during gameplay
     if (state.screen === 'game') {
@@ -5090,13 +5162,30 @@
       }
     }
 
-    // Check button hitboxes (reverse order = topmost first)
+    // Check button hitboxes (reverse order = topmost first; exact visual hit preferred over expanded pad)
+    let matchedHb = null;
     for (let i = state.hitboxes.length - 1; i >= 0; i--) {
       const hb = state.hitboxes[i];
-      if (hb.action && pos.x >= hb.x && pos.x <= hb.x + hb.w && pos.y >= hb.y && pos.y <= hb.y + hb.h) {
-        state.pressId = hb.id;
-        return;
+      if (!hb.action) continue;
+      if (pos.x >= hb.vx && pos.x <= hb.vx + hb.vw && pos.y >= hb.vy && pos.y <= hb.vy + hb.vh) {
+        matchedHb = hb;
+        break;
       }
+    }
+    if (!matchedHb) {
+      for (let i = state.hitboxes.length - 1; i >= 0; i--) {
+        const hb = state.hitboxes[i];
+        if (!hb.action) continue;
+        if (pos.x >= hb.x && pos.x <= hb.x + hb.w && pos.y >= hb.y && pos.y <= hb.y + hb.h) {
+          matchedHb = hb;
+          break;
+        }
+      }
+    }
+    if (matchedHb) {
+      state.pressId = matchedHb.id;
+      state.pressInfo = { id: matchedHb.id, pointerId: e.pointerId, cx: e.clientX, cy: e.clientY };
+      return;
     }
 
     // 40x40 Village World: pan / pinch / placement / path paint / unlock plot!
@@ -5125,6 +5214,7 @@
       state.cam.drag = {
         mode: 'pan',
         sx: pos.x, sy: pos.y,
+        scx: e.clientX, scy: e.clientY,
         cx: state.cam.x, cy: state.cam.y,
         moved: false,
       };
@@ -5242,12 +5332,16 @@
         } else if (['fence', 'gate', 'path', 'water', 'erase'].includes(state.cam.drag.mode)) {
           applyDrawToolAt(pos.x, pos.y, state.cam.drag.mode);
         } else if (state.cam.drag.mode === 'pan') {
-          const dx = pos.x - state.cam.drag.sx;
-          const dy = pos.y - state.cam.drag.sy;
-          if (Math.hypot(dx, dy) > 8) state.cam.drag.moved = true;
-          state.cam.x = state.cam.drag.cx - dx / state.cam.zoom;
-          state.cam.y = state.cam.drag.cy - dy / state.cam.zoom;
-          clampCamera();
+          const sdx = e.clientX - state.cam.drag.scx;
+          const sdy = e.clientY - state.cam.drag.scy;
+          if (Math.hypot(sdx, sdy) >= TAP_SLOP_SCREEN_PX) state.cam.drag.moved = true;
+          if (state.cam.drag.moved) {
+            const dx = pos.x - state.cam.drag.sx;
+            const dy = pos.y - state.cam.drag.sy;
+            state.cam.x = state.cam.drag.cx - dx / state.cam.zoom;
+            state.cam.y = state.cam.drag.cy - dy / state.cam.zoom;
+            clampCamera();
+          }
         }
       }
     }
@@ -5285,9 +5379,14 @@
     if (state.pressId) {
       const pos = getCanvasPos(e);
       const id = state.pressId;
+      const pInfo = state.pressInfo;
       state.pressId = null;
+      state.pressInfo = null;
       const hb = state.hitboxes.find(h => h.id === id);
-      if (hb && hb.action && pos.x >= hb.x && pos.x <= hb.x + hb.w && pos.y >= hb.y && pos.y <= hb.y + hb.h) {
+      const moveScreen = pInfo ? Math.hypot(e.clientX - pInfo.cx, e.clientY - pInfo.cy) : 999;
+      const inside = hb && pos.x >= hb.x && pos.x <= hb.x + hb.w && pos.y >= hb.y && pos.y <= hb.y + hb.h;
+      // Treat movement under 12 screen px as a reliable tap (even if finger drifts slightly!)
+      if (hb && hb.action && (inside || moveScreen < TAP_SLOP_SCREEN_PX)) {
         hb.action();
       }
       return;
@@ -5341,8 +5440,19 @@
     }
   }
 
+  function cancelPointer(e) {
+    if (e && state.cam.pointers[e.pointerId]) delete state.cam.pointers[e.pointerId];
+    if (Object.keys(state.cam.pointers).length < 2) state.cam.pinchDist = null;
+    state.pressId = null;
+    state.pressInfo = null;
+    state.drag = null;
+    state.cam.drag = null;
+    state.drawPreview = null;
+    state.currentStroke = null;
+  }
+
   canvas.addEventListener('pointerup', endPointer);
-  canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('pointercancel', cancelPointer);
 
   function toggleMusic() {
     state.musicMuted = !state.musicMuted;
