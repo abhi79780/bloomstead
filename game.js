@@ -455,6 +455,47 @@
     return `${y}-${m}-${day}`;
   }
 
+  const DAILY_GIFT_REWARDS = [
+    { day: 1, coins: 50,  wood: 0,  flowers: 0,  sprite: 'icon_coin',   label: '50 Coins' },
+    { day: 2, coins: 0,   wood: 5,  flowers: 0,  sprite: 'icon_wood',   label: '5 Wood' },
+    { day: 3, coins: 0,   wood: 0,  flowers: 5,  sprite: 'icon_flower', label: '5 Flowers' },
+    { day: 4, coins: 100, wood: 0,  flowers: 0,  sprite: 'icon_coin',   label: '100 Coins' },
+    { day: 5, coins: 0,   wood: 10, flowers: 0,  sprite: 'icon_wood',   label: '10 Wood' },
+    { day: 6, coins: 0,   wood: 0,  flowers: 10, sprite: 'icon_flower', label: '10 Flowers' },
+    { day: 7, coins: 200, wood: 10, flowers: 10, sprite: 'icon_gift',   label: '200 Coins + 10 Wood + 10 Flowers' },
+  ];
+
+  function normalizeDailyGift(raw) {
+    const g = raw && typeof raw === 'object' ? raw : {};
+    const dayNum = Number(g.day);
+    return {
+      lastClaimDate: typeof g.lastClaimDate === 'string' ? g.lastClaimDate : '',
+      day: dayNum >= 1 && dayNum <= 7 ? Math.floor(dayNum) : 1,
+      totalClaimed: Number.isFinite(Number(g.totalClaimed)) && Number(g.totalClaimed) >= 0 ? Math.floor(Number(g.totalClaimed)) : 0,
+    };
+  }
+
+  function canClaimDailyGift(todayKey = getTodayKey()) {
+    const g = state.dailyGift || { lastClaimDate: '' };
+    if (!g.lastClaimDate) return true;
+    // Strict chronological YYYY-MM-DD check blocks same-day claims AND moving device date backwards
+    return todayKey > g.lastClaimDate;
+  }
+
+  function getMsUntilMidnight() {
+    const now = new Date();
+    const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+    return Math.max(0, next.getTime() - now.getTime());
+  }
+
+  function formatCountdown(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const h = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+    const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+    const s = String(totalSec % 60).padStart(2, '0');
+    return `${h}:${m}:${s}`;
+  }
+
   function hashString(str) {
     let h = 2166136261 >>> 0;
     for (let i = 0; i < str.length; i++) {
@@ -637,6 +678,7 @@
       totalBlocks: 0,
       levelsCompleted: 0,
       dailyCompleted: {},
+      dailyGift: { lastClaimDate: '', day: 1, totalClaimed: 0 },
       owned: [],
       buildingLevels: {},
       windmillLastCollect: 0,
@@ -665,6 +707,7 @@
         ...parsed,
         buildingLevels: parsed.buildingLevels && typeof parsed.buildingLevels === 'object' ? parsed.buildingLevels : {},
         itemTimers: parsed.itemTimers && typeof parsed.itemTimers === 'object' ? parsed.itemTimers : {},
+        dailyGift: normalizeDailyGift(parsed.dailyGift),
       };
     } catch {
       return defaultSave();
@@ -685,6 +728,7 @@
         totalBlocks: state.totalBlocks,
         levelsCompleted: state.levelsCompleted,
         dailyCompleted: state.dailyCompleted,
+        dailyGift: state.dailyGift,
         owned: state.owned,
         buildingLevels: state.buildingLevels,
         windmillLastCollect: state.windmillLastCollect,
@@ -729,6 +773,7 @@
     totalBlocks: saved.totalBlocks,
     levelsCompleted: saved.levelsCompleted,
     dailyCompleted: saved.dailyCompleted || {},
+    dailyGift: normalizeDailyGift(saved.dailyGift),
     owned: Array.isArray(saved.owned) ? saved.owned : [],
     buildingLevels: saved.buildingLevels || {},
     windmillLastCollect: saved.windmillLastCollect || 0,
@@ -2573,6 +2618,45 @@
       ctx.restore();
     }
 
+    // Daily Gift button on Home (existing icon_gift asset + "!" badge when ready)
+    const giftReady = canClaimDailyGift();
+    const gx = 16;
+    const gy = 92;
+    const gs = 68;
+    const gPressed = state.pressId === 'home_daily_gift';
+    const gBounce = giftReady && !gPressed ? Math.sin(state.time * 4.2) * 3 : 0;
+    const gScale = gPressed ? 0.94 : giftReady ? 1 + Math.sin(state.time * 3.4) * 0.04 : 1;
+    ctx.save();
+    ctx.translate(gx + gs / 2, gy + gs / 2 + gBounce);
+    ctx.scale(gScale, gScale);
+    ctx.fillStyle = 'rgba(255, 244, 214, 0.94)';
+    ctx.strokeStyle = '#6b3b19';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(-gs / 2, -gs / 2, gs, gs, 18);
+    ctx.fill();
+    ctx.stroke();
+    drawSpriteFit(ctx, 'icon_gift', 0, -2, 50, 48);
+    if (giftReady) {
+      ctx.fillStyle = '#e03131';
+      ctx.strokeStyle = '#fff9eb';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(gs / 2 - 4, -gs / 2 + 4, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff9eb';
+      ctx.font = '900 18px "Trebuchet MS", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', gs / 2 - 4, -gs / 2 + 5);
+    }
+    ctx.restore();
+    registerHitbox('home_daily_gift', gx, gy, gs, gs, () => {
+      AudioFX.click();
+      openDailyGiftModal();
+    });
+
     // Gently pulsing Play button!
     const playPulse = 1 + Math.sin(state.time * 2.8) * 0.028;
     const pw = 408 * playPulse;
@@ -4054,7 +4138,17 @@
     console.log(`[Popup] ${action}: "${title}" (via ${eventType})`);
   }
 
+  let dailyGiftCountdownTimer = null;
+
+  function stopDailyGiftCountdown() {
+    if (dailyGiftCountdownTimer) {
+      clearInterval(dailyGiftCountdownTimer);
+      dailyGiftCountdownTimer = null;
+    }
+  }
+
   function clearOverlayDOM(reason = 'clearOverlayDOM') {
+    stopDailyGiftCountdown();
     if (lastPopupTitle) {
       logPopup('CLOSE', lastPopupTitle, reason);
       lastPopupTitle = null;
@@ -4743,6 +4837,157 @@
     });
   }
 
+  function openDailyGiftModal(justClaimedReward = null) {
+    state.modal = 'dailyGift';
+    const { scroll } = makePopupShell('Daily Gift', () => {
+      state.modal = null;
+      clearOverlayDOM('dailyGiftClose');
+    });
+
+    const todayKey = getTodayKey();
+    const g = normalizeDailyGift(state.dailyGift);
+    state.dailyGift = g;
+    const ready = canClaimDailyGift(todayKey);
+    const currentDay = g.day; // Next reward day to claim (1..7)
+    const todayReward = DAILY_GIFT_REWARDS[currentDay - 1];
+
+    // Hero section with reward animation when just claimed
+    const hero = document.createElement('div');
+    hero.style.cssText = 'display:flex; flex-direction:column; align-items:center; gap:6px; padding:6px 0 10px;';
+    const giftWrap = document.createElement('div');
+    giftWrap.style.cssText = 'display:flex; align-items:center; justify-content:center; transition:transform 0.28s cubic-bezier(0.22,1.5,0.45,1);';
+    giftWrap.appendChild(createSpriteCanvas(justClaimedReward ? justClaimedReward.sprite : 'icon_gift', 84));
+    if (justClaimedReward) {
+      giftWrap.style.transform = 'scale(1.22)';
+      requestAnimationFrame(() => {
+        setTimeout(() => { giftWrap.style.transform = 'scale(1)'; }, 260);
+      });
+    }
+    hero.appendChild(giftWrap);
+
+    const headline = document.createElement('div');
+    headline.style.cssText = 'font-size:18px; font-weight:900; color:#4b2410; text-align:center;';
+    if (justClaimedReward) {
+      headline.textContent = `Day ${justClaimedReward.day} Claimed!`;
+    } else if (ready) {
+      headline.textContent = `Day ${currentDay} Gift Ready!`;
+    } else {
+      headline.textContent = 'Come back tomorrow';
+    }
+    hero.appendChild(headline);
+
+    const sub = document.createElement('div');
+    sub.style.cssText = 'font-size:14px; font-weight:800; color:#7c4d24; text-align:center;';
+    if (justClaimedReward) {
+      sub.textContent = `+${justClaimedReward.label}`;
+    } else if (ready) {
+      sub.textContent = todayReward.label;
+    } else {
+      sub.textContent = `Next gift: Day ${currentDay} (${todayReward.label})`;
+    }
+    hero.appendChild(sub);
+
+    if (justClaimedReward) {
+      const comeBack = document.createElement('div');
+      comeBack.style.cssText = 'font-size:13px; font-weight:800; color:#5c3416; margin-top:2px;';
+      comeBack.textContent = 'Come back tomorrow';
+      hero.appendChild(comeBack);
+    }
+
+    scroll.appendChild(hero);
+
+    // 7-day reward cycle strip
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:12px;';
+    DAILY_GIFT_REWARDS.forEach(r => {
+      const isCurrent = ready && r.day === currentDay;
+      const isClaimedInCycle = r.day < currentDay || (!ready && r.day === currentDay - 1) || (!ready && currentDay === 1 && r.day === 7 && g.totalClaimed > 0);
+      const cell = document.createElement('div');
+      const bg = isCurrent ? '#fff2b2' : isClaimedInCycle ? '#e8f5d6' : '#fff8e8';
+      const border = isCurrent ? '#e67700' : isClaimedInCycle ? '#5c940d' : '#c38c4c';
+      cell.style.cssText = `background:${bg}; border:2.5px solid ${border}; border-radius:12px; padding:6px 4px; display:flex; flex-direction:column; align-items:center; gap:2px;` + (r.day === 7 ? ' grid-column:span 2;' : '');
+      const dLbl = document.createElement('div');
+      dLbl.style.cssText = 'font-size:12px; font-weight:900; color:#4b2410;';
+      dLbl.textContent = `Day ${r.day}${isClaimedInCycle ? ' ✓' : ''}`;
+      cell.appendChild(dLbl);
+      cell.appendChild(createSpriteCanvas(r.sprite, 36));
+      const rLbl = document.createElement('div');
+      rLbl.style.cssText = 'font-size:11px; font-weight:800; color:#6b3b19; text-align:center; line-height:1.15;';
+      rLbl.textContent = r.day === 7 ? '200🪙 10🪵 10🌸' : r.label.replace(' Coins', '🪙').replace(' Wood', '🪵').replace(' Flowers', '🌸');
+      cell.appendChild(rLbl);
+      grid.appendChild(cell);
+    });
+    scroll.appendChild(grid);
+
+    if (ready) {
+      let claiming = false;
+      const claimBtn = document.createElement('button');
+      claimBtn.type = 'button';
+      claimBtn.className = 'item-action-btn gold';
+      claimBtn.style.cssText = 'width:100%; justify-content:center; font-size:17px;';
+      claimBtn.textContent = 'Claim Gift';
+      claimBtn.addEventListener('click', () => {
+        if (claiming) return;
+        const nowKey = getTodayKey();
+        if (!canClaimDailyGift(nowKey)) {
+          claimBtn.disabled = true;
+          openDailyGiftModal();
+          return;
+        }
+        claiming = true;
+        claimBtn.disabled = true;
+        const claimedDay = normalizeDailyGift(state.dailyGift).day;
+        const reward = DAILY_GIFT_REWARDS[claimedDay - 1];
+        // Update date & day BEFORE saving so fast taps/refreshes can never double-claim
+        state.dailyGift = {
+          lastClaimDate: nowKey,
+          day: (claimedDay % 7) + 1,
+          totalClaimed: (state.dailyGift.totalClaimed || 0) + 1,
+        };
+        if (reward.coins) state.coins += reward.coins;
+        if (reward.wood) state.wood += reward.wood;
+        if (reward.flowers) state.flowers += reward.flowers;
+        saveNow();
+        AudioFX.levelWin();
+        // Trigger canvas sparkles & top-bar pop feedback
+        spawnSparkle(STAGE_W / 2, 320, 1.4);
+        if (reward.coins) state.topBarPop.coins = 1;
+        if (reward.wood) state.topBarPop.wood = 1;
+        if (reward.flowers) state.topBarPop.flowers = 1;
+        openDailyGiftModal(reward);
+        showToast(`+${reward.label}!`);
+      });
+      scroll.appendChild(claimBtn);
+    } else {
+      const box = document.createElement('div');
+      box.className = 'settings-row';
+      box.style.cssText = 'justify-content:center; flex-direction:column; gap:2px; text-align:center;';
+      const t1 = document.createElement('div');
+      t1.className = 's-label';
+      t1.textContent = 'Come back tomorrow';
+      const cd = document.createElement('div');
+      cd.style.cssText = 'font-size:20px; font-weight:900; color:#8f5605; font-variant-numeric:tabular-nums;';
+      const updateCd = () => {
+        if (canClaimDailyGift()) {
+          stopDailyGiftCountdown();
+          openDailyGiftModal();
+          return;
+        }
+        cd.textContent = `Next gift in ${formatCountdown(getMsUntilMidnight())}`;
+      };
+      updateCd();
+      stopDailyGiftCountdown();
+      dailyGiftCountdownTimer = setInterval(updateCd, 1000);
+      box.append(t1, cd);
+      scroll.appendChild(box);
+    }
+
+    const note = document.createElement('div');
+    note.style.cssText = 'font-size:11.5px; font-weight:700; color:#7c4d24; text-align:center; margin-top:8px;';
+    note.textContent = 'Missing a day never resets your 7-day cycle!';
+    scroll.appendChild(note);
+  }
+
   function openCollection() {
     state.modal = 'collection';
     const { scroll } = makePopupShell('Collection', () => {
@@ -4779,6 +5024,14 @@
         cnt.className = 'c-count';
         cnt.textContent = e.sub;
         tile.append(lbl, cnt);
+        if (e.onClick) {
+          tile.style.cursor = 'pointer';
+          tile.style.borderColor = '#e67700';
+          tile.addEventListener('click', () => {
+            AudioFX.click();
+            e.onClick();
+          });
+        }
         grid.appendChild(tile);
       });
       scroll.appendChild(grid);
@@ -4796,7 +5049,7 @@
       { sprite: 'tile_meal', label: 'Chicken', sub: `${state.apples}`, unlocked: true },
       { sprite: 'icon_coin', label: 'Coins', sub: `${state.coins}`, unlocked: true },
       { sprite: 'tile_meal', label: 'Chicken Tile', sub: 'Collected', unlocked: state.apples > 0 },
-      { sprite: 'icon_gift', label: 'Daily Gift', sub: `${Object.keys(state.dailyCompleted).length} won`, unlocked: Object.keys(state.dailyCompleted).length > 0 },
+      { sprite: 'icon_gift', label: 'Daily Gift', sub: canClaimDailyGift() ? 'Ready!' : `Day ${normalizeDailyGift(state.dailyGift).day}/7`, unlocked: true, onClick: openDailyGiftModal },
     ]);
 
     addSection('Buildings & Decor', SHOP_ITEMS.map(item => ({
@@ -5573,6 +5826,7 @@
         // Restore cloud save from CrazyGames SDK Data module
         const parsed = JSON.parse(sdkRaw);
         Object.assign(state, defaultSave(), parsed);
+        state.dailyGift = normalizeDailyGift(state.dailyGift);
         localStorage.setItem(SAVE_KEY, sdkRaw);
       } else if (localRaw) {
         // Migrate existing localStorage save into SDK Data without overwriting existing data
