@@ -4045,8 +4045,20 @@
   // 12. DOM OVERLAY SCREENS (Shop, Collection, Settings, Level Complete, Board Full)
   // --------------------------------------------------------------------------
   const uiLayer = document.getElementById('ui-layer');
+  const POPUP_OPEN_GUARD_MS = 350;
+  let popupOpenedAt = 0;
+  let lastPopupTitle = null;
+  let lastCanvasTapAt = 0;
 
-  function clearOverlayDOM() {
+  function logPopup(action, title, eventType) {
+    console.log(`[Popup] ${action}: "${title}" (via ${eventType})`);
+  }
+
+  function clearOverlayDOM(reason = 'clearOverlayDOM') {
+    if (lastPopupTitle) {
+      logPopup('CLOSE', lastPopupTitle, reason);
+      lastPopupTitle = null;
+    }
     uiLayer.innerHTML = '';
     state.confirmReset = false;
   }
@@ -4062,15 +4074,26 @@
   }
 
   function makePopupShell(titleText, onClose, allowBackdropClose = true) {
-    clearOverlayDOM();
+    clearOverlayDOM('replace');
+    popupOpenedAt = Date.now();
+    lastPopupTitle = titleText;
+    logPopup('OPEN', titleText, 'makePopupShell');
     const backdrop = document.createElement('div');
     backdrop.className = 'overlay-backdrop';
     if (allowBackdropClose) {
       backdrop.addEventListener('click', e => {
-        if (e.target === backdrop) {
-          AudioFX.click();
-          onClose();
+        if (e.target !== backdrop) return;
+        const sinceOpen = Date.now() - popupOpenedAt;
+        const sinceTap = Date.now() - lastCanvasTapAt;
+        if (sinceOpen < POPUP_OPEN_GUARD_MS || sinceTap < POPUP_OPEN_GUARD_MS) {
+          logPopup('IGNORED_BACKDROP', titleText, `${e.type} (${sinceOpen}ms since open, ${sinceTap}ms since canvas tap)`);
+          e.preventDefault();
+          e.stopPropagation();
+          return;
         }
+        logPopup('CLOSE_REQUEST', titleText, `backdrop:${e.type}`);
+        AudioFX.click();
+        onClose();
       });
     }
 
@@ -4089,7 +4112,16 @@
     closeBtn.className = 'sprite-close-btn';
     closeBtn.setAttribute('aria-label', 'Close');
     closeBtn.appendChild(createSpriteCanvas('btn_close', 44));
-    closeBtn.addEventListener('click', () => {
+    closeBtn.addEventListener('click', e => {
+      const sinceOpen = Date.now() - popupOpenedAt;
+      const sinceTap = Date.now() - lastCanvasTapAt;
+      if (sinceOpen < POPUP_OPEN_GUARD_MS || sinceTap < POPUP_OPEN_GUARD_MS) {
+        logPopup('IGNORED_CLOSE', titleText, `${e.type} (${sinceOpen}ms since open, ${sinceTap}ms since canvas tap)`);
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      logPopup('CLOSE_REQUEST', titleText, `closeBtn:${e.type}`);
       AudioFX.click();
       onClose();
     });
@@ -5348,6 +5380,10 @@
   });
 
   function endPointer(e) {
+    // Always release camera pointer tracking so stale fingers never swallow Confirm/Cancel or Edit tools
+    if (e && state.cam.pointers[e.pointerId]) delete state.cam.pointers[e.pointerId];
+    if (Object.keys(state.cam.pointers).length < 2) state.cam.pinchDist = null;
+
     if (state.drag) {
       const d = state.drag;
       state.drag = null;
@@ -5387,6 +5423,7 @@
       const inside = hb && pos.x >= hb.x && pos.x <= hb.x + hb.w && pos.y >= hb.y && pos.y <= hb.y + hb.h;
       // Treat movement under 12 screen px as a reliable tap (even if finger drifts slightly!)
       if (hb && hb.action && (inside || moveScreen < TAP_SLOP_SCREEN_PX)) {
+        lastCanvasTapAt = Date.now();
         hb.action();
       }
       return;
@@ -5453,6 +5490,27 @@
 
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', cancelPointer);
+
+  // Prevent mobile browsers from synthesizing delayed mouse/click events after canvas touches
+  ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(evtName => {
+    canvas.addEventListener(evtName, e => {
+      if (e.cancelable) e.preventDefault();
+    }, { passive: false });
+  });
+
+  // Also absorb any stray synthetic click landing on the overlay backdrop/close immediately after a canvas tap
+  uiLayer.addEventListener('click', e => {
+    const sinceOpen = Date.now() - popupOpenedAt;
+    const sinceTap = Date.now() - lastCanvasTapAt;
+    if (sinceOpen < POPUP_OPEN_GUARD_MS || sinceTap < POPUP_OPEN_GUARD_MS) {
+      const target = e.target;
+      if (target && (target.classList?.contains('overlay-backdrop') || target.closest?.('.sprite-close-btn'))) {
+        logPopup('BLOCKED_SYNTHETIC_CLICK', lastPopupTitle || 'popup', e.type);
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }
+  }, true);
 
   function toggleMusic() {
     state.musicMuted = !state.musicMuted;
